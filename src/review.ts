@@ -282,7 +282,8 @@ export async function review(
       }
       if (!receipt.error?.includes("max_tokens_exceeded")) continue;
       try {
-        const tighter = Math.floor(requestBytes(request) / 2);
+        const sharedBytes = requestBytes(build(lens, { ...scope, diff: [], files: [] }));
+        const tighter = sharedBytes + Math.floor((requestBytes(request) - sharedBytes) / 2);
         const children = sliceReviewContext(
           scope,
           (part) => build(lens, part),

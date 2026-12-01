@@ -151,9 +151,8 @@ jev-review adversarial-review /path/to/repo \
   --contract docs/columnar-table-contract.md
 ```
 
-`adversarial-review` attacks the exact patch and its tests. Its leads must be
-counterexamples or test mutations with expected and actual observations, not
-generic redesign advice.
+`adversarial-review` requires a non-empty frozen patch. Its leads should
+identify counterexamples or test mutations with expected and actual observations.
 
 Review an issue body or saved GitHub evidence:
 
@@ -198,12 +197,17 @@ jev-review backlog . --github-repo owner/repo \
 GitHub apply is currently a manual integration boundary: live mutation
 operations require repository permissions and should be used only after
 dry-run output and stale-snapshot checks are verified.
+Use `--dry-run` and `--apply` in separate invocations.
 
 Review an uncommitted code worktree:
 
 ```sh
 jev-review code . --base HEAD --head WORKTREE
 ```
+
+When a saved patch is supplied with a commit as `--head`, inferred changed
+files are read from that commit. Supplemental `--file` inputs outside the
+patch use the working tree.
 
 Generate and inspect requests without network access:
 

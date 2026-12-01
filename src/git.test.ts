@@ -96,3 +96,68 @@ test("review context keeps historical head and worktree sources distinct", async
     "committed\n",
   );
 });
+
+test("a saved patch reads its changed file from the selected head", async () => {
+  const repository = await mkdtemp(path.join(os.tmpdir(), "jev-review-pinned-"));
+  const git = (...args: string[]) => execFileAsync("git", ["-C", repository, ...args]);
+  await git("init", "-q");
+  await writeFile(path.join(repository, "record.txt"), "committed\n");
+  await git("add", "record.txt");
+  await git(
+    "-c",
+    "user.name=Fixture",
+    "-c",
+    "user.email=fixture@example.test",
+    "commit",
+    "-qm",
+    "Add record",
+  );
+  const { stdout: revision } = await git("rev-parse", "HEAD");
+  const { stdout: patch } = await git("show", "--format=", "HEAD", "--", "record.txt");
+  const diffFile = path.join(repository, "review.patch");
+  await writeFile(diffFile, patch);
+  await writeFile(path.join(repository, "record.txt"), "dirty\n");
+
+  const context = await createReviewContext({
+    repository,
+    base: "HEAD",
+    head: revision.trim(),
+    diffFile,
+    includeDiff: true,
+    files: [],
+    contracts: [],
+    maxFileBytes: 1024,
+    maxDiffBytes: 1024,
+    maxFileChunks: 2,
+  });
+  assert.equal(context.files.find(({ path }) => path === "record.txt")?.content, "committed\n");
+});
+
+test("saved patches collect source for octal-quoted UTF-8 paths", async () => {
+  const repository = await mkdtemp(path.join(os.tmpdir(), "jev-review-quoted-"));
+  const diffFile = path.join(repository, "review.patch");
+  const file = "café.txt";
+  const quoted = "caf\\303\\251.txt";
+  await writeFile(path.join(repository, file), "after\n");
+  await writeFile(
+    diffFile,
+    `diff --git "a/${quoted}" "b/${quoted}"\n--- "a/${quoted}"\n+++ "b/${quoted}"\n@@ -1 +1 @@\n-before\n+after\n`,
+  );
+
+  const context = await createReviewContext({
+    repository,
+    base: "HEAD",
+    head: "WORKTREE",
+    diffFile,
+    includeDiff: true,
+    files: [],
+    contracts: [],
+    maxFileBytes: 1024,
+    maxDiffBytes: 1024,
+    maxFileChunks: 2,
+  });
+  assert.deepEqual(
+    context.files.map(({ path, content }) => [path, content]),
+    [[file, "after\n"]],
+  );
+});

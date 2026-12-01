@@ -460,6 +460,34 @@ test("a TypeSafe token rejection is retried with smaller slices", async () => {
   assert.ok(report.results.slice(1).every(({ error }) => error === null));
 });
 
+test("token-limit retries keep a shared contract larger than the files", async () => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "jev-review-shared-contract-"));
+  const files = ["one.ts", "two.ts"].map((name) => source(name, "code\n".repeat(300)));
+  const contract = source("contract.md", "Shared contract rule.\n".repeat(330));
+  const scope = { ...context, files, contracts: [contract] };
+  const largestSingleRequest = Math.max(
+    ...files.map((file) =>
+      requestBytes(buildRequest("code", "tests", { ...scope, files: [file] }, settings.model)),
+    ),
+  );
+  const report = await review("code", scope, ["tests"], { ...settings, outputDir }, undefined, {
+    resolveApiKey: async () => "test-key",
+    askJev: async (request) => {
+      assert.deepEqual(request.state.contracts, [contract]);
+      if (requestBytes(request) > largestSingleRequest) {
+        throw new Error("TypeSafe returned HTTP 400: max_tokens_exceeded");
+      }
+      return answer(request);
+    },
+  });
+
+  assert.equal(report.results[0]?.retried, true);
+  assert.deepEqual(
+    report.results.slice(1).map(({ files, error }) => ({ files, error })),
+    files.map(({ path }) => ({ files: [path], error: null })),
+  );
+});
+
 test("optimize requests require measurable hot-path evidence", () => {
   const optimize = buildRequest(
     "optimize",

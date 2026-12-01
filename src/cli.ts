@@ -151,7 +151,7 @@ Options:
   --state <open|closed|all> GitHub issue state (default: open)
   --limit <n>             Maximum GitHub issues to fetch (default: 10000)
   --plan <path>           Write the generated backlog plan to a path
-  --apply <path>          Apply an explicitly approved backlog plan
+  --apply <path>          Apply an approved backlog plan (incompatible with --dry-run)
   --candidates <path>     Candidate JSON for verify mode
   --severity              Add a 0–4 severity estimate in verify mode
   --lens <csv>            Override the mode's default lenses
@@ -425,6 +425,9 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
     options.lenses = parseLenses(options.mode, lensValue);
     options.explicitLenses = true;
   }
+  if (options.applyPlanFile && options.dryRun) {
+    fail("--apply cannot be combined with --dry-run");
+  }
   if (mode === "verify") {
     if (!options.candidatesFile) fail("verify requires --candidates <JSON file>");
     if (options.applyPlanFile) fail("--apply is unavailable in verify mode");
@@ -465,13 +468,14 @@ function validateReviewContext(options: CliOptions, context: ReviewContext): voi
       "prioritize requires structured JSON items with number/id/key and title/name; use --file target/open-issues.json",
     );
   }
+  const hasDiff = context.diff.some((part) => part.content.trim().length > 0);
+  if (options.mode === "adversarial-review" && !hasDiff) {
+    fail("adversarial-review requires a non-empty frozen diff");
+  }
   if (
-    (options.mode === "code" ||
-      options.mode === "bughunt" ||
-      options.mode === "optimize" ||
-      options.mode === "adversarial-review") &&
+    (options.mode === "code" || options.mode === "bughunt" || options.mode === "optimize") &&
     context.files.length === 0 &&
-    !context.diff.some((part) => part.content.trim().length > 0)
+    !hasDiff
   ) {
     fail("code review found no changed source; use --file for explicit source evidence");
   }
@@ -561,7 +565,7 @@ function agentDescription(): Record<string, unknown> {
     safety: {
       credentials: "TYPESAFE_API_KEY or ~/.config/typesafe/jev.key",
       dryRun:
-        "--dry-run writes requests without a TypeSafe call or key lookup; live backlog can still fetch GitHub issues",
+        "--dry-run writes requests without a TypeSafe call or key lookup. Live backlog can still fetch GitHub issues. --apply is incompatible.",
       reviewPolicy:
         "Jev returns advisory probabilities; source and executable evidence decide defects and priority",
     },

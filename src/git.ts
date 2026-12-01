@@ -111,8 +111,9 @@ export async function createReviewContext(options: GitContextOptions): Promise<R
     }
     if (worktree) changed.push(...(await untrackedPaths(options.repository)));
   }
-  const sourcePaths = [...new Set([...changed, ...options.files])];
-  const sourceHead = options.diffFile || options.head === "WORKTREE" ? undefined : options.head;
+  const inferredPaths = new Set(changed);
+  const sourcePaths = [...new Set([...inferredPaths, ...options.files])];
+  const sourceHead = options.head === "WORKTREE" ? undefined : options.head;
   const files: SourceFile[] = [];
   for (let index = 0; index < sourcePaths.length; index += 8) {
     const batch = await Promise.all(
@@ -124,7 +125,7 @@ export async function createReviewContext(options: GitContextOptions): Promise<R
             file,
             options.maxFileBytes,
             options.maxFileChunks,
-            sourceHead,
+            options.diffFile && !inferredPaths.has(file) ? undefined : sourceHead,
           ),
         ),
     );
@@ -219,22 +220,51 @@ async function* readPatchSections(file: string, limit: number): AsyncGenerator<[
   if (segments.length) yield [segments.join(""), truncated];
 }
 
+const gitPathEscapes: Record<string, string> = {
+  a: "\u0007",
+  b: "\b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  '"': '"',
+  "\\": "\\",
+};
+
+function decodeGitPath(value: string): string | undefined {
+  if (!value.startsWith('"')) return value;
+  if (!value.endsWith('"') || value.length < 2) return undefined;
+  const chunks = value.slice(1, -1).split(/\\([0-3][0-7]{2}|[abfnrtv"\\])/g);
+  const bytes: Buffer[] = [];
+  for (const [index, chunk] of chunks.entries()) {
+    if (index % 2 === 0) {
+      if (/["\\]/.test(chunk)) return undefined;
+      bytes.push(Buffer.from(chunk));
+    } else if (chunk.length === 3) {
+      bytes.push(Buffer.from([Number.parseInt(chunk, 8)]));
+    } else {
+      bytes.push(Buffer.from(gitPathEscapes[chunk]!));
+    }
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(bytes));
+  } catch {
+    return undefined;
+  }
+}
+
 function patchPaths(section: string): { file?: string; previous?: string } {
   const endOfHeader = section.search(/^(?:@@|GIT binary patch)/m);
   const headers = endOfHeader < 0 ? section : section.slice(0, endOfHeader);
   const decode = (raw: string | undefined, prefix: string): string | undefined => {
     if (!raw) return undefined;
-    let value = raw.replace(/\t$/, "");
-    if (raw.startsWith('"')) {
-      try {
-        value = JSON.parse(raw) as string;
-      } catch {
-        return undefined;
-      }
-    }
-    if (!value.startsWith(prefix) || value === "/dev/null") return undefined;
+    const value = decodeGitPath(raw.replace(/\t$/, ""));
+    if (!value?.startsWith(prefix) || value === "/dev/null") return undefined;
     const file = value.slice(prefix.length);
-    return file && !path.isAbsolute(file) && !file.split("/").includes("..") ? file : undefined;
+    return file && !file.includes("\0") && !path.isAbsolute(file) && !file.split("/").includes("..")
+      ? file
+      : undefined;
   };
   return {
     file:
