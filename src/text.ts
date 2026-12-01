@@ -1,3 +1,26 @@
+import type { SourceFile } from "./types.js";
+
+export function sourceTexts(files: SourceFile[]): Map<string, string> {
+  const documents = new Map<string, string>();
+  for (const file of files) {
+    documents.set(file.path, (documents.get(file.path) ?? "") + file.content);
+  }
+  return documents;
+}
+
+export function jsonRows(text: string): unknown[] | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (Array.isArray(value)) return value;
+  if (value !== null && typeof value === "object" && "items" in value && Array.isArray(value.items))
+    return value.items;
+  return null;
+}
+
 export function splitUtf8(value: string, maxBytes: number, maxParts: number): [string[], boolean] {
   if (maxBytes <= 0 || maxParts <= 0) {
     throw new RangeError("chunk byte limits must be positive");

@@ -6,7 +6,8 @@ export type ReviewMode =
   | "issue"
   | "document"
   | "prioritize"
-  | "backlog";
+  | "backlog"
+  | "verify";
 
 export type ReviewLens =
   | "planner"
@@ -39,7 +40,13 @@ export interface ChoiceQuestion {
   criteria: Record<string, string>;
 }
 
-export type JevQuestion = NoulQuestion | ChoiceQuestion;
+export interface ScoreQuestion {
+  type: "score";
+  instructions: string;
+  criteria: string[];
+}
+
+export type JevQuestion = NoulQuestion | ChoiceQuestion | ScoreQuestion;
 
 export interface JevRequest {
   model: string;
@@ -59,7 +66,14 @@ export interface ChoiceAnswer {
   probabilities: Record<string, number>;
 }
 
-export type JevAnswer = NoulAnswer | ChoiceAnswer;
+export interface ScoreAnswer {
+  type: "score";
+  score: number;
+  confidence: number;
+  probabilities: Record<string, number>;
+}
+
+export type JevAnswer = NoulAnswer | ChoiceAnswer | ScoreAnswer;
 
 export interface JevResponse {
   model: string;
@@ -76,6 +90,15 @@ export interface SourceFile {
   truncated: boolean;
   part: number;
   parts: number;
+  fragment?: number;
+  fragments?: number;
+}
+
+export interface Truncation {
+  kind: "diff" | "source" | "contract";
+  path: string;
+  retainedParts: number;
+  byteLimit: number;
 }
 
 export interface ReviewContext {
@@ -86,6 +109,7 @@ export interface ReviewContext {
   files: SourceFile[];
   contracts: SourceFile[];
   focus?: string;
+  truncations?: Truncation[];
 }
 
 export interface ReviewOptions {
@@ -97,6 +121,7 @@ export interface ReviewOptions {
   maxDiffBytes: number;
   maxFileChunks: number;
   maxContextBytes: number;
+  maxInputTokens?: number;
   batchSize: number;
   requestTimeoutMs: number;
 }
@@ -108,14 +133,35 @@ export interface Finding {
   probability: number;
   answer: string;
   responseFile: string;
+  questionId: string;
+  files: string[];
+  control?: number;
+  delta?: number;
 }
 
-export interface LensResult {
-  lens: ReviewLens;
+export interface RequestReceipt {
   requestFile: string;
   responseFile: string | null;
   response: JevResponse | null;
+  error: string | null;
+  errorFile?: string;
+}
+
+export interface QuestionScore {
+  questionId: string;
+  probability: number;
+  control: number | null;
+  delta: number | null;
+}
+
+export interface LensResult extends RequestReceipt {
+  lens: ReviewLens;
+  slice: number;
+  files: string[];
   findings: Finding[];
+  control: number | null;
+  scores: QuestionScore[];
+  retried?: boolean;
 }
 
 export interface ReviewReport {
@@ -125,6 +171,7 @@ export interface ReviewReport {
   head: string;
   threshold: number;
   generatedAt: string;
+  truncations: Truncation[];
   results: LensResult[];
   findings: Finding[];
   dryRun: boolean;

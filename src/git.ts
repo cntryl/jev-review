@@ -1,10 +1,12 @@
 import { execFile, spawn } from "node:child_process";
+import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { open } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { JevReviewError } from "./error.js";
 import { splitUtf8 } from "./text.js";
-import type { ReviewContext, SourceFile } from "./types.js";
+import type { ReviewContext, SourceFile, Truncation } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -19,7 +21,6 @@ interface GitContextOptions {
   maxFileBytes: number;
   maxDiffBytes: number;
   maxFileChunks: number;
-  maxContextBytes: number;
 }
 
 async function git(repository: string, args: string[]): Promise<string> {
@@ -68,75 +69,82 @@ async function collectFile(
 }
 
 export async function createReviewContext(options: GitContextOptions): Promise<ReviewContext> {
-  let diff: string;
-  let changed: string[];
+  let diff: SourceFile[] = [];
+  let changed: string[] = [];
+  const diffLimit = options.maxDiffBytes * options.maxFileChunks;
   if (options.diffFile) {
-    [diff] = await readBoundedUtf8(options.diffFile, options.maxDiffBytes * options.maxFileChunks);
-    changed = changedPathsFromDiff(diff);
-  } else if (!options.includeDiff) {
-    diff = "";
-    changed = [];
-  } else if (options.head === "WORKTREE") {
-    const hasHead =
-      (await gitOptional(options.repository, ["rev-parse", "--verify", "HEAD"])) !== null;
-    if (!hasHead) {
-      diff = "";
-      changed = await untrackedPaths(options.repository);
-    } else {
-      [diff] = await readBoundedGit(
-        options.repository,
-        ["diff", "--binary", options.base],
-        options.maxDiffBytes * options.maxFileChunks,
-      );
-      changed = [
-        ...(await git(options.repository, ["diff", "--name-only", options.base]))
-          .trim()
-          .split("\n")
-          .filter(Boolean),
-        ...(await untrackedPaths(options.repository)),
-      ];
+    for await (const [section, truncated] of readPatchSections(options.diffFile, diffLimit)) {
+      const { file, previous } = patchPaths(section);
+      diff.push(...diffParts(section, file ?? previous ?? options.diffFile, options, truncated));
+      if (file) changed.push(file);
     }
-  } else {
-    [diff] = await readBoundedGit(
-      options.repository,
-      ["diff", "--binary", `${options.base}...${options.head}`],
-      options.maxDiffBytes * options.maxFileChunks,
-    );
-    changed = (
-      await git(options.repository, ["diff", "--name-only", `${options.base}...${options.head}`])
-    )
-      .trim()
-      .split("\n")
-      .filter(Boolean);
+  } else if (options.includeDiff) {
+    const worktree = options.head === "WORKTREE";
+    const revision = worktree ? options.base : `${options.base}...${options.head}`;
+    const hasHead =
+      !worktree ||
+      (await gitOptional(options.repository, ["rev-parse", "--verify", "HEAD"])) !== null;
+    if (hasHead) {
+      const entries = (
+        await git(options.repository, ["diff", "--name-status", "--no-renames", "-z", revision])
+      ).split("\0");
+      const changes: { file: string; deleted: boolean }[] = [];
+      for (let index = 0; index + 1 < entries.length; index += 2) {
+        const file = entries[index + 1];
+        if (file) changes.push({ file, deleted: entries[index] === "D" });
+      }
+      for (let index = 0; index < changes.length; index += 8) {
+        const batch = changes.slice(index, index + 8);
+        const parts = await Promise.all(
+          batch.map(async ({ file }) => {
+            const [contents, truncated] = await readBoundedGit(
+              options.repository,
+              ["--literal-pathspecs", "diff", "--binary", "--no-renames", revision, "--", file],
+              diffLimit,
+            );
+            return diffParts(contents, file, options, truncated);
+          }),
+        );
+        diff.push(...parts.flat());
+      }
+      changed = changes.filter(({ deleted }) => !deleted).map(({ file }) => file);
+    }
+    if (worktree) changed.push(...(await untrackedPaths(options.repository)));
   }
-  const [diffParts, diffTruncated] = splitUtf8(diff, options.maxDiffBytes, options.maxFileChunks);
   const sourcePaths = [...new Set([...changed, ...options.files])];
   const sourceHead = options.diffFile || options.head === "WORKTREE" ? undefined : options.head;
-  const files = await Promise.all(
-    sourcePaths.map((file) =>
-      collectFile(
-        options.repository,
-        file,
-        options.maxFileBytes,
-        options.maxFileChunks,
-        sourceHead,
-      ),
-    ),
-  ).then((groups) => groups.flat());
+  const files: SourceFile[] = [];
+  for (let index = 0; index < sourcePaths.length; index += 8) {
+    const batch = await Promise.all(
+      sourcePaths
+        .slice(index, index + 8)
+        .map((file) =>
+          collectFile(
+            options.repository,
+            file,
+            options.maxFileBytes,
+            options.maxFileChunks,
+            sourceHead,
+          ),
+        ),
+    );
+    files.push(...batch.flat());
+  }
   const contracts = await Promise.all(
     options.contracts.map((file) =>
       collectFile(options.repository, file, options.maxFileBytes, options.maxFileChunks),
     ),
   ).then((groups) => groups.flat());
-  const contextBytes = [...diffParts, ...files, ...contracts]
-    .map((part) =>
-      typeof part === "string" ? Buffer.byteLength(part) : Buffer.byteLength(part.content),
-    )
-    .reduce((total, bytes) => total + bytes, 0);
-  if (contextBytes > options.maxContextBytes) {
-    throw new JevReviewError(
-      `review evidence is ${contextBytes} bytes; reduce --file/--contract scope below --max-context-bytes=${options.maxContextBytes}`,
-    );
+  const truncations: Truncation[] = [];
+  for (const [kind, parts, byteLimit] of [
+    ["diff", diff, diffLimit],
+    ["source", files, options.maxFileBytes * options.maxFileChunks],
+    ["contract", contracts, options.maxFileBytes * options.maxFileChunks],
+  ] as const) {
+    for (const part of parts) {
+      if (part.truncated)
+        truncations.push({ kind, path: part.path, retainedParts: part.part, byteLimit });
+    }
   }
   return {
     repository:
@@ -144,33 +152,105 @@ export async function createReviewContext(options: GitContextOptions): Promise<R
       path.resolve(options.repository),
     base: options.base,
     head: options.head,
-    diff: diffParts.map((content, index) => ({
-      path: "<git-diff>",
-      content,
-      truncated: diffTruncated && index === diffParts.length - 1,
-      part: index + 1,
-      parts: diffParts.length + (diffTruncated ? 1 : 0),
-    })),
+    diff,
     files,
     contracts,
+    truncations,
+  };
+}
+
+function diffParts(
+  contents: string,
+  path: string,
+  options: GitContextOptions,
+  cut: boolean,
+): SourceFile[] {
+  const [chunks, chunkTruncated] = splitUtf8(contents, options.maxDiffBytes, options.maxFileChunks);
+  const truncated = cut || chunkTruncated;
+  return chunks.map((content, index) => ({
+    path,
+    content,
+    truncated: truncated && index === chunks.length - 1,
+    part: index + 1,
+    parts: chunks.length + (truncated ? 1 : 0),
+  }));
+}
+
+async function* readPatchSections(file: string, limit: number): AsyncGenerator<[string, boolean]> {
+  const prefix = "diff --git ";
+  let bytes = 0;
+  let segments: string[] = [];
+  let pending = "";
+  let startOfLine = true;
+  let truncated = false;
+  for await (const chunk of createReadStream(file, { encoding: "utf8" })) {
+    const text = pending + String(chunk);
+    pending = "";
+    for (const segment of text.split(/(?<=\n)/)) {
+      if (!segment) continue;
+      if (startOfLine && segment.length < prefix.length && prefix.startsWith(segment)) {
+        pending = segment;
+        break;
+      }
+      if (startOfLine && segment.startsWith(prefix) && bytes) {
+        yield [segments.join(""), truncated];
+        segments = [];
+        bytes = 0;
+        truncated = false;
+      }
+      const segmentBytes = Buffer.byteLength(segment);
+      const room = limit - bytes;
+      if (segmentBytes <= room) {
+        segments.push(segment);
+        bytes += segmentBytes;
+      } else if (!truncated) {
+        const decoder = new StringDecoder("utf8");
+        segments.push(decoder.write(Buffer.from(segment).subarray(0, room)));
+        bytes = limit;
+        truncated = true;
+      }
+      startOfLine = segment.endsWith("\n");
+    }
+  }
+  if (pending) {
+    segments.push(pending.slice(0, limit - bytes));
+    truncated ||= pending.length > limit - bytes;
+  }
+  if (segments.length) yield [segments.join(""), truncated];
+}
+
+function patchPaths(section: string): { file?: string; previous?: string } {
+  const endOfHeader = section.search(/^(?:@@|GIT binary patch)/m);
+  const headers = endOfHeader < 0 ? section : section.slice(0, endOfHeader);
+  const decode = (raw: string | undefined, prefix: string): string | undefined => {
+    if (!raw) return undefined;
+    let value = raw.replace(/\t$/, "");
+    if (raw.startsWith('"')) {
+      try {
+        value = JSON.parse(raw) as string;
+      } catch {
+        return undefined;
+      }
+    }
+    if (!value.startsWith(prefix) || value === "/dev/null") return undefined;
+    const file = value.slice(prefix.length);
+    return file && !path.isAbsolute(file) && !file.split("/").includes("..") ? file : undefined;
+  };
+  return {
+    file:
+      decode(/^\+\+\+ (.+)$/m.exec(headers)?.[1], "b/") ??
+      decode(/^rename to (.+)$/m.exec(headers)?.[1], ""),
+    previous:
+      decode(/^--- (.+)$/m.exec(headers)?.[1], "a/") ??
+      decode(/^rename from (.+)$/m.exec(headers)?.[1], ""),
   };
 }
 
 export function changedPathsFromDiff(diff: string): string[] {
   const paths = new Set<string>();
-  for (const line of diff.split("\n")) {
-    const match = /^\+\+\+ (.+)$/.exec(line);
-    if (!match?.[1]) {
-      continue;
-    }
-    const raw = match[1];
-    const decoded = raw.startsWith('"') ? JSON.parse(raw) : raw;
-    if (decoded === "/dev/null") {
-      continue;
-    }
-    if (typeof decoded === "string" && decoded.startsWith("b/")) {
-      paths.add(decoded.slice(2));
-    }
+  for (const section of diff.split(/(?=^diff --git )/m)) {
+    const { file } = patchPaths(section);
+    if (file) paths.add(file);
   }
   return [...paths];
 }
@@ -206,6 +286,7 @@ async function readBoundedGit(
     const room = maxBytes + 4 - retained;
     if (room <= 0) {
       truncated = true;
+      child.kill("SIGTERM");
       return;
     }
     const bounded = chunk.subarray(0, room);

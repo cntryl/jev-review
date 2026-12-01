@@ -3,7 +3,10 @@ import path from "node:path";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createReviewContext } from "./git.js";
 import { defaultLenses } from "./lenses.js";
-import { candidateLabels, review } from "./review.js";
+import { candidateLabels, focusedReview, plannerEvidence, review } from "./review.js";
+import { defaultContextBytes, defaultInputTokens } from "./requests.js";
+import { verify } from "./verify.js";
+import { sourceTexts } from "./text.js";
 import {
   applyBacklogPlan,
   buildBacklogPlan,
@@ -22,6 +25,7 @@ interface CliOptions {
   files: string[];
   contracts: string[];
   lenses: ReviewLens[];
+  explicitLenses: boolean;
   model: string;
   threshold: number;
   outputDir: string;
@@ -31,6 +35,7 @@ interface CliOptions {
   maxDiffBytes: number;
   maxFileChunks: number;
   maxContextBytes: number;
+  maxInputTokens: number;
   batchSize: number;
   requestTimeoutMs: number;
   githubRepo?: string;
@@ -38,6 +43,8 @@ interface CliOptions {
   backlogLimit: number;
   backlogPlanFile?: string;
   applyPlanFile?: string;
+  candidatesFile?: string;
+  severity: boolean;
 }
 
 const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example: string }> = {
@@ -99,6 +106,12 @@ const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example:
       "Fetch issues from GitHub with --github-repo, or supply saved --file evidence. Use --dry-run before approved mutations.",
     example: "jev-review backlog . --github-repo owner/repo --limit 10000 --dry-run",
   },
+  verify: {
+    summary: "Rank concrete claims against their evidence and a known-false control.",
+    evidence:
+      "Supply --candidates <JSON file> with id, claim, evidence, and optional probeOutputs. Use --severity for a 0–4 impact score.",
+    example: "jev-review verify --candidates candidates.json --severity",
+  },
 };
 
 function usage(mode?: ReviewMode): string {
@@ -106,7 +119,7 @@ function usage(mode?: ReviewMode): string {
     ? `
 Mode: ${mode}
 ${modeHelp[mode].summary}
-Default lenses: ${defaultLenses[mode].join(",")}
+${mode === "verify" ? "Questions: one yes/no judgment per candidate and a control in each request" : `Default lenses: ${defaultLenses[mode].join(",")}`}
 Evidence: ${modeHelp[mode].evidence}
 Example:
   ${modeHelp[mode].example}
@@ -121,9 +134,10 @@ Commands:
   document                Review documentation accuracy, consistency and reader impact
   prioritize              Compare backlog evidence and recommend a next slice
   backlog                 Triage and organize a GitHub issue backlog
+  verify                  Rank evidence-backed candidates against controls
   describe                Emit machine-readable local usage and guardrails
 `;
-  return `jev-review <code|bughunt|optimize|adversarial-review|issue|document|prioritize|backlog> [repository]
+  return `jev-review <code|bughunt|optimize|adversarial-review|issue|document|prioritize|backlog|verify> [repository]
 ${modeSection}
 Options:
   --mode <name>           Mode when using the 'review' alias
@@ -138,16 +152,19 @@ Options:
   --limit <n>             Maximum GitHub issues to fetch (default: 10000)
   --plan <path>           Write the generated backlog plan to a path
   --apply <path>          Apply an explicitly approved backlog plan
+  --candidates <path>     Candidate JSON for verify mode
+  --severity              Add a 0–4 severity estimate in verify mode
   --lens <csv>            Override the mode's default lenses
   --model <name>          TypeSafe model alias (default: jev-latest)
-  --threshold <number>    Finding probability threshold (default: 0.30)
+  --threshold <number>    Lead threshold (default: 0.70 for focused review/verify, 0.30 otherwise)
   --output <dir>          Receipt directory (default: target/jev-review)
   --api-key-file <path>   Jev key file (default: ~/.config/typesafe/jev.key)
   --max-file-bytes <n>    Per-file source cap (default: 65536)
-  --max-diff-bytes <n>    Diff cap (default: 262144)
-  --max-file-chunks <n>   Maximum chunks retained per source/diff (default: 8)
-  --max-context-bytes <n>  Maximum total evidence in one Jev lens (default: 8388608)
-  --batch-size <n>        Maximum concurrent Jev lenses (default: 2)
+  --max-diff-bytes <n>    Bytes per diff chunk (default: 262144)
+  --max-file-chunks <n>   Maximum chunks retained per source or diff input (default: 8)
+  --max-context-bytes <n>  Maximum serialized bytes per request (default: ${defaultContextBytes})
+  --max-input-tokens <n>   Input token budget estimated from UTF-8 bytes (default: ${defaultInputTokens})
+  --batch-size <n>        Maximum concurrent Jev requests (default: 2)
   --request-timeout-ms <n> TypeSafe request deadline (default: 120000)
   --dry-run               Write requests without calling TypeSafe
   -h, --help              Show help
@@ -192,7 +209,8 @@ function parseMode(command: string | undefined): ReviewMode {
     command === "issue" ||
     command === "document" ||
     command === "prioritize" ||
-    command === "backlog"
+    command === "backlog" ||
+    command === "verify"
   ) {
     return command;
   }
@@ -215,6 +233,7 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
   let mode = parseMode(command);
   const modeWasExplicit = command !== "review" && command !== "code";
   let lensValue: string | undefined;
+  let thresholdOverride: number | undefined;
   const positionals: string[] = [];
   const options: CliOptions = {
     mode,
@@ -223,6 +242,7 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
     files: [],
     contracts: [],
     lenses: defaultLenses[mode],
+    explicitLenses: false,
     model: "jev-latest",
     threshold: 0.3,
     outputDir: "target/jev-review",
@@ -230,11 +250,13 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
     maxFileBytes: 65_536,
     maxDiffBytes: 262_144,
     maxFileChunks: 8,
-    maxContextBytes: 8 * 1024 * 1024,
+    maxContextBytes: defaultContextBytes,
+    maxInputTokens: defaultInputTokens,
     batchSize: 2,
     requestTimeoutMs: 120_000,
     backlogState: "open",
     backlogLimit: 10_000,
+    severity: false,
   };
   for (let index = 1; index < args.length; index += 1) {
     const arg = args[index];
@@ -288,6 +310,12 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
       case "--apply":
         options.applyPlanFile = take(args, index++);
         break;
+      case "--candidates":
+        options.candidatesFile = take(args, index++);
+        break;
+      case "--severity":
+        options.severity = true;
+        break;
       case "--lens":
         lensValue = take(args, index++);
         break;
@@ -295,7 +323,7 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
         options.model = take(args, index++);
         break;
       case "--threshold":
-        options.threshold = Number(take(args, index++));
+        thresholdOverride = Number(take(args, index++));
         break;
       case "--output":
         options.outputDir = take(args, index++);
@@ -314,6 +342,9 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
         break;
       case "--max-context-bytes":
         options.maxContextBytes = Number(take(args, index++));
+        break;
+      case "--max-input-tokens":
+        options.maxInputTokens = Number(take(args, index++));
         break;
       case "--batch-size":
         options.batchSize = Number(take(args, index++));
@@ -341,6 +372,7 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
   if (positionals.length > 1) {
     return fail("only one repository path may be supplied");
   }
+  options.threshold = thresholdOverride ?? (focusedReview(mode) || mode === "verify" ? 0.7 : 0.3);
   if (!(options.threshold >= 0 && options.threshold <= 1)) {
     return fail("threshold must be between 0 and 1");
   }
@@ -354,14 +386,31 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
   ) {
     return fail("byte limits must be safe integers of at least 4");
   }
-  if (!(options.maxFileChunks > 0 && options.batchSize > 0)) {
-    return fail("chunk and batch limits must be positive");
+  if (
+    ![options.maxFileChunks, options.batchSize].every(
+      (limit) => Number.isSafeInteger(limit) && limit > 0,
+    )
+  ) {
+    return fail("chunk and batch limits must be positive integers");
   }
-  if (!(options.requestTimeoutMs > 0)) {
-    return fail("request timeout must be positive");
+  if (
+    !(
+      Number.isSafeInteger(options.requestTimeoutMs) &&
+      options.requestTimeoutMs > 0 &&
+      options.requestTimeoutMs <= 2_147_483_647
+    )
+  ) {
+    return fail("request timeout must be a positive integer up to 2147483647 ms");
   }
   if (!(Number.isSafeInteger(options.maxContextBytes) && options.maxContextBytes > 0)) {
     return fail("max context bytes must be a positive safe integer");
+  }
+  if (
+    !Number.isSafeInteger(options.maxInputTokens) ||
+    options.maxInputTokens < 1024 ||
+    options.maxInputTokens > 262_000
+  ) {
+    return fail("input token budget must be an integer from 1024 to 262000");
   }
   if (
     !(
@@ -372,8 +421,15 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
   ) {
     return fail("backlog limit must be between 1 and 10000");
   }
-  if (lensValue) {
+  if (lensValue !== undefined) {
     options.lenses = parseLenses(options.mode, lensValue);
+    options.explicitLenses = true;
+  }
+  if (mode === "verify") {
+    if (!options.candidatesFile) fail("verify requires --candidates <JSON file>");
+    if (options.applyPlanFile) fail("--apply is unavailable in verify mode");
+  } else if (options.candidatesFile || options.severity) {
+    fail("--candidates and --severity require verify mode");
   }
   return {
     repository: path.resolve(positionals[0] ?? process.cwd()),
@@ -435,6 +491,8 @@ function agentDescription(): Record<string, unknown> {
       },
       bughunt: {
         lenses: defaultLenses.bughunt,
+        lensSelection:
+          "Includes planner when the focus or a supplied path identifies planner evidence; --lens overrides selection",
         required: ["--focus <subsystem>", "--contract <authoritative invariant>"],
         recommended: ["--file <focused caller/callee source>", "--lens <focused lens csv>"],
         example:
@@ -478,23 +536,32 @@ function agentDescription(): Record<string, unknown> {
         recommended: ["--state open", "--limit 10000", "--contract <roadmap>"],
         example: "jev-review backlog . --github-repo owner/repo --limit 10000 --dry-run",
       },
+      verify: {
+        required:
+          "--candidates <JSON array or {candidates: []} of id, claim, evidence, optional probeOutputs>",
+        recommended: ["--severity", "--dry-run"],
+        example: "jev-review verify --candidates candidates.json --severity",
+      },
     },
     defaults: {
       threshold: 0.3,
+      focusedThreshold: 0.7,
       batchSize: 2,
       requestTimeoutMs: 120000,
-      maxContextBytes: 8388608,
+      maxContextBytes: defaultContextBytes,
+      maxInputTokens: defaultInputTokens,
       receiptDirectory: "target/jev-review",
       model: "jev-latest",
     },
     exits: {
       0: "No finding reached the threshold",
       2: "At least one lead requires source/executable verification",
-      1: "Invocation, Git, filesystem, deadline, or TypeSafe failure",
+      1: "Invocation, incomplete evidence, filesystem, deadline, or TypeSafe failure",
     },
     safety: {
       credentials: "TYPESAFE_API_KEY or ~/.config/typesafe/jev.key",
-      dryRun: "--dry-run writes requests without key resolution or network access",
+      dryRun:
+        "--dry-run writes requests without a TypeSafe call or key lookup; live backlog can still fetch GitHub issues",
       reviewPolicy:
         "Jev returns advisory probabilities; source and executable evidence decide defects and priority",
     },
@@ -503,10 +570,10 @@ function agentDescription(): Record<string, unknown> {
 
 function backlogIssuesFromContext(context: ReviewContext) {
   const evidence: unknown[] = [];
-  for (const file of context.files) {
+  for (const text of sourceTexts(context.files).values()) {
     let parsed: unknown;
     try {
-      parsed = JSON.parse(file.content);
+      parsed = JSON.parse(text);
     } catch {
       continue;
     }
@@ -517,6 +584,50 @@ function backlogIssuesFromContext(context: ReviewContext) {
 
 async function main(): Promise<void> {
   const { repository, options } = parse(process.argv.slice(2));
+  if (options.mode === "verify") {
+    const report = await verify(
+      path.resolve(repository, options.candidatesFile!),
+      options.severity,
+      options,
+      options.apiKeyFile,
+    );
+    if (report.dryRun) {
+      process.stdout.write(
+        `Wrote ${report.requests.length} verification requests. Report: ${report.reportFile}\n`,
+      );
+      return;
+    }
+    process.stdout.write(
+      `Candidate\tYes\tControl\tDelta${options.severity ? "\tSeverity\tControl severity" : ""}\tLead\tClaim\n`,
+    );
+    for (const candidate of report.ranked) {
+      const scores = [
+        candidate.id,
+        candidate.probability.toFixed(2),
+        candidate.control.toFixed(2),
+        candidate.delta.toFixed(2),
+      ];
+      if (options.severity)
+        scores.push(candidate.severity!.toFixed(2), candidate.controlSeverity!.toFixed(2));
+      scores.push(candidate.lead ? "yes" : "", candidate.claim.replace(/[\s\p{C}]+/gu, " ").trim());
+      process.stdout.write(`${scores.join("\t")}\n`);
+    }
+    for (const request of report.requests) {
+      if (request.error)
+        process.stderr.write(`verify ${request.candidates.join(", ")}: ${request.error}\n`);
+      else if (request.control !== null && request.control > 0.3)
+        process.stderr.write(
+          `verify ${request.candidates.join(", ")}: control scored ${request.control.toFixed(2)}; no lead promoted\n`,
+        );
+    }
+    process.stdout.write(`Report: ${report.reportFile}\n`);
+    process.exitCode = report.requests.some(({ error }) => error)
+      ? 1
+      : report.ranked.some(({ lead }) => lead)
+        ? 2
+        : 0;
+    return;
+  }
   if (options.applyPlanFile) {
     if (!options.githubRepo) {
       fail("--apply requires --github-repo <owner/repo>");
@@ -563,7 +674,6 @@ async function main(): Promise<void> {
     maxFileBytes: options.maxFileBytes,
     maxDiffBytes: options.maxDiffBytes,
     maxFileChunks: options.maxFileChunks,
-    maxContextBytes: options.maxContextBytes,
   });
   if (options.mode === "backlog" && options.githubRepo) {
     const issues = await fetchBacklog(
@@ -581,6 +691,22 @@ async function main(): Promise<void> {
     });
   }
   validateReviewContext(options, context);
+  if (
+    options.mode === "bughunt" &&
+    !plannerEvidence(context) &&
+    options.lenses.includes("planner")
+  ) {
+    if (options.explicitLenses) {
+      process.stderr.write(
+        "bughunt: planner lens explicitly selected without a planner-specific focus or path\n",
+      );
+    } else {
+      options.lenses = options.lenses.filter((lens) => lens !== "planner");
+      process.stderr.write(
+        "bughunt: skipped planner lens because the focus and paths lack planner evidence\n",
+      );
+    }
+  }
   if (options.mode === "backlog") {
     const repo = options.githubRepo ?? context.repository;
     const plan = buildBacklogPlan(repo, backlogIssuesFromContext(context), {
@@ -594,22 +720,45 @@ async function main(): Promise<void> {
     await writeFile(planPath, `${JSON.stringify(plan, null, 2)}\n`);
   }
   const report = await review(options.mode, context, options.lenses, options, options.apiKeyFile);
+  for (const cut of report.truncations) {
+    process.stderr.write(
+      `Truncated ${cut.kind} ${cut.path}: retained ${cut.retainedParts} parts within the ${cut.byteLimit}-byte cap\n`,
+    );
+  }
   if (report.dryRun) {
     process.stdout.write(`Wrote ${report.results.length} Jev requests to ${options.outputDir}\n`);
     return;
   }
 
+  for (const result of report.results) {
+    if (result.error) {
+      process.stderr.write(
+        `${result.lens} slice ${result.slice}: ${result.error}${result.retried ? " (split and retried)" : ""}\n`,
+      );
+    } else if (result.control !== null && result.control > 0.3) {
+      process.stderr.write(
+        `${result.lens} slice ${result.slice}: control scored ${result.control.toFixed(2)}; no lead promoted\n`,
+      );
+    }
+  }
+  const complete = report.results.filter(({ error }) => !error).length;
   process.stdout.write(
-    `${report.results.length} Jev reviews complete; ${report.findings.length} finding(s) at or above ${report.threshold.toFixed(2)}\n`,
+    `${complete} Jev requests complete; ${report.findings.length} lead(s) at or above ${report.threshold.toFixed(2)}\n`,
   );
   for (const finding of report.findings) {
+    const baseline =
+      finding.control === undefined
+        ? ""
+        : `, control ${finding.control.toFixed(2)}, Δ ${finding.delta!.toFixed(2)}`;
+    const files = finding.files.length ? ` [${finding.files.join(", ")}]` : "";
+    const answer = finding.type === "noul" ? "yes" : finding.answer;
     process.stdout.write(
-      `- [${finding.lens}] ${finding.answer} (${finding.probability.toFixed(2)}): ${finding.question}\n`,
+      `- [${finding.lens}] ${answer} (${finding.probability.toFixed(2)}${baseline})${files}: ${finding.question}\n`,
     );
   }
-  if (report.findings.length > 0) {
-    process.exitCode = 2;
-  }
+  const incomplete =
+    report.truncations.length || report.results.some(({ error, retried }) => error && !retried);
+  process.exitCode = incomplete ? 1 : report.findings.length > 0 ? 2 : 0;
 }
 
 main().catch((error: unknown) => {

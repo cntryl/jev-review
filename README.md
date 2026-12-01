@@ -10,6 +10,7 @@ Local TypeScript CLI for typed Jev reviews of:
 - `document`: factual accuracy, consistency, clarity, and operator expectations
 - `prioritize`: impact, readiness, dependency order, and next-slice rationale
 - `backlog`: batched GitHub issue triage with P0-P3, label, dependency, and milestone planning
+- `verify`: evidence-backed candidate ranking with a known-false control and optional severity scores
 
 Jev findings are advisory leads. Source and executable evidence decide whether
 a lead is a real defect. This repository is currently `private` for local
@@ -17,7 +18,7 @@ evaluation; it is not configured for npm publication.
 
 Local evaluation limitations are intentional:
 
-- the CLI does not fetch GitHub issues or PRs; provide saved JSON/text evidence;
+- individual issue and pull request reviews use saved JSON or text evidence;
 - Jev returns typed probabilities and categories, not patch-ready explanations;
 - backlog JSON arrays (or `{ "items": [...] }`) can be ranked by concrete
   `number`/`id`/`key` and `title`/`name`; other formats receive rationale review
@@ -77,8 +78,52 @@ jev-review bughunt /path/to/repo \
 
 `bughunt` requires a named subsystem and an authoritative contract. Its
 positive leads are hypotheses to probe: each must identify a concrete trigger,
-the violated invariant, and a deterministic test or source check. It is not a
-generic “review this code” prompt.
+the violated invariant, and a deterministic test or source check. The default
+lenses follow the focus and supplied file paths. A planner lens requires a
+planner-related focus or path for automatic selection. Use `--lens` to choose
+lenses explicitly. Protocol-focused reviews use questions about message
+sequences, boundaries, and recovery.
+
+### Verify concrete candidates
+
+Read the implementation first and record one checkable claim per candidate.
+Include the exact input, the file and function, and the expected behavior
+from a contract or reference implementation. Attach probe output when
+available. This example uses a JSON array. An object with a `candidates`
+array also works.
+
+```json
+[
+  {
+    "id": "missing-key",
+    "claim": "A lookup for a missing key returns a stale value.",
+    "evidence": {
+      "source": "src/store.ts:40, lookup()",
+      "input": "Look up xyz in an empty store.",
+      "expected": "Return a missing result."
+    },
+    "probeOutputs": {
+      "reference": "missing",
+      "implementation": "stale value"
+    }
+  }
+]
+```
+
+```sh
+jev-review verify --candidates candidates.json --severity --dry-run
+jev-review verify --candidates candidates.json --severity
+```
+
+Each request asks one yes/no question per candidate and includes a known-false
+control. Results are ranked by the probability difference from that request's
+control and saved with the original claim and evidence. `--severity` adds a
+0–4 estimate of user-visible impact and the control's severity. A lead requires
+the configured threshold and a control score of at most `0.30`. A high control
+score calls for a narrower question or stronger evidence. Confirm candidates
+with executable probes before fixing them. For compatibility reviews, run the
+same probe against the pinned reference version and the implementation build.
+Use a trace from the actual driver when a claim depends on driver behavior.
 
 Find measurable optimizations without dropping correctness:
 
@@ -177,15 +222,27 @@ repositories.
 
 - Exit `0`: no Jev lead reached the threshold.
 - Exit `2`: at least one lead reached the threshold and needs verification.
-- Exit `1`: invocation, Git, filesystem, timeout, or TypeSafe failure.
+- Exit `1`: invocation, incomplete evidence, filesystem, timeout, or TypeSafe failure.
 
-Default threshold: `0.30`. Default batch concurrency: `2`. Default request
-deadline: `120000 ms`.
+The default lead threshold is `0.70` for `bughunt`, `optimize`,
+`adversarial-review`, and `verify`, and `0.30` for other modes. Focused
+review categories are recorded in the responses. The yes/no probability
+determines whether a lead qualifies. Requests are saved before execution,
+and failures get an error receipt.
 
-Large diffs and files are read through bounded buffers and split into
-UTF-8-safe parts. `--max-file-bytes`, `--max-diff-bytes`, and
-`--max-file-chunks` control retained context; a truncated final part is marked
-explicitly rather than represented as complete.
+The default request deadline is `120000 ms` with up to two concurrent requests.
+`--max-context-bytes` caps serialized request bytes at 256 KiB by default.
+`--max-input-tokens` defaults to 28,000 and uses serialized UTF-8 bytes as a
+conservative estimate with reserved space for server overhead. Large reviews
+are split by file or issue group. A review request rejected for its token
+count is split and retried when the evidence can be divided further.
+
+`--max-file-bytes`, `--max-diff-bytes`, and `--max-file-chunks` control
+retention. The CLI and report identify each truncated source, diff, or contract.
+Split reviews by behavior, with relevant tests and contracts in each slice.
+When a single candidate or shared contract exceeds the budget, provide a
+focused excerpt. After reviewing the slices, reconcile coverage and examine
+behavior that crosses their boundaries.
 
 ## Local development
 

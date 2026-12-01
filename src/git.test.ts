@@ -14,6 +14,8 @@ test("changedPathsFromDiff handles quoted paths and skips deletions", () => {
     'diff --git "a/docs/operator guide.md" "b/docs/operator guide.md"',
     "--- a/docs/operator guide.md",
     '+++ "b/docs/operator guide.md"',
+    "@@ -1 +1 @@",
+    "+++ b/not-a-file.ts",
     "+hello",
     "diff --git a/removed.ts b/removed.ts",
     "--- a/removed.ts",
@@ -21,6 +23,35 @@ test("changedPathsFromDiff handles quoted paths and skips deletions", () => {
   ].join("\n");
 
   assert.deepEqual(changedPathsFromDiff(diff), ["docs/operator guide.md"]);
+});
+
+test("saved patches retain later files and identify a file cut by the cap", async () => {
+  const repository = await mkdtemp(path.join(os.tmpdir(), "jev-review-patch-"));
+  const diffFile = path.join(repository, "review.patch");
+  const markers = (file: string) =>
+    `diff --git a/${file} b/${file}\n--- a/${file}\n+++ b/${file}\n@@ -1 +1 @@\n`;
+  const second = `${markers("second.ts")}-before\n+after\n`;
+  await writeFile(diffFile, `${markers("first.ts")}-before\n+${"a".repeat(80_000)}\n${second}`);
+  await writeFile(path.join(repository, "first.ts"), "x".repeat(300));
+  await writeFile(path.join(repository, "second.ts"), "after\n");
+
+  const context = await createReviewContext({
+    repository,
+    base: "HEAD",
+    head: "WORKTREE",
+    diffFile,
+    includeDiff: true,
+    files: [],
+    contracts: [],
+    maxFileBytes: 128,
+    maxDiffBytes: 128,
+    maxFileChunks: 2,
+  });
+  assert.deepEqual(context.truncations, [
+    { kind: "diff", path: "first.ts", retainedParts: 2, byteLimit: 256 },
+    { kind: "source", path: "first.ts", retainedParts: 2, byteLimit: 256 },
+  ]);
+  assert.equal(context.diff.find(({ path }) => path === "second.ts")?.content, second);
 });
 
 test("review context keeps historical head and worktree sources distinct", async () => {
@@ -44,7 +75,6 @@ test("review context keeps historical head and worktree sources distinct", async
     maxFileBytes: 1024,
     maxDiffBytes: 1024,
     maxFileChunks: 2,
-    maxContextBytes: 16_384,
   });
   assert.equal(worktree.files.find((file) => file.path === "tracked.txt")?.content, "worktree\n");
   assert.equal(worktree.files.find((file) => file.path === "untracked.txt")?.content, "new\n");
@@ -60,7 +90,6 @@ test("review context keeps historical head and worktree sources distinct", async
     maxFileBytes: 1024,
     maxDiffBytes: 1024,
     maxFileChunks: 2,
-    maxContextBytes: 16_384,
   });
   assert.equal(
     historical.files.find((file) => file.path === "tracked.txt")?.content,

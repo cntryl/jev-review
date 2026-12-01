@@ -273,6 +273,27 @@ const bughuntLenses: Partial<Record<ReviewLens, LensDefinition>> = {
   },
 };
 
+export const protocolBughuntQuestions: Partial<Record<ReviewLens, Record<string, string>>> = {
+  semantics: {
+    authority_invariant:
+      "Can one concrete message sequence take the implementation to a state forbidden by the supplied protocol contract?",
+    zero_null_identity:
+      "Can a concrete boundary-length message cause the implementation to consume a different number of bytes than the supplied protocol contract specifies?",
+  },
+  resources: {
+    failure_overlap:
+      "Can a concrete rejected or cancelled operation leave a buffer owned by the reviewed connection past the documented release point?",
+    publication_after_failure:
+      "Can one concrete failed operation emit a success response before the protocol error is handled?",
+  },
+  tests: {
+    oracle_escape:
+      "Can a documented invalid response sequence still satisfy a supplied test assertion?",
+    restart_retry_boundary:
+      "Is there a concrete documented error-recovery transition whose response order is unasserted in the supplied tests?",
+  },
+};
+
 const optimizeLenses: Partial<Record<ReviewLens, LensDefinition>> = {
   planner: {
     instructions:
@@ -734,6 +755,7 @@ export const lensDefinitions: Record<ReviewMode, Partial<Record<ReviewLens, Lens
   document: documentLenses,
   prioritize: prioritizeLenses,
   backlog: backlogLenses,
+  verify: {},
 };
 
 export const defaultLenses: Record<ReviewMode, ReviewLens[]> = {
@@ -745,4 +767,5 @@ export const defaultLenses: Record<ReviewMode, ReviewLens[]> = {
   document: ["accuracy", "consistency", "clarity", "operator_expectations"],
   prioritize: ["impact", "readiness", "dependencies", "ranking"],
   backlog: ["impact", "readiness", "dependencies", "graph", "labels", "milestones", "ranking"],
+  verify: [],
 };

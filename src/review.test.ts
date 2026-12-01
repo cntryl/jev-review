@@ -8,10 +8,48 @@ import {
   candidateChunks,
   candidateLabels,
   extractFindings,
+  plannerEvidence,
   review,
 } from "./review.js";
 import { buildBacklogPlan, chunkBacklog } from "./backlog.js";
-import type { JevRequest, JevResponse } from "./types.js";
+import { requestBytes } from "./requests.js";
+import type { JevRequest, JevResponse, ReviewContext, ReviewOptions } from "./types.js";
+
+const context: ReviewContext = {
+  repository: "test/repo",
+  base: "main",
+  head: "HEAD",
+  diff: [],
+  files: [],
+  contracts: [],
+};
+
+const settings: ReviewOptions = {
+  model: "jev-test",
+  threshold: 0.7,
+  outputDir: "",
+  dryRun: false,
+  maxFileBytes: 65_536,
+  maxDiffBytes: 262_144,
+  maxFileChunks: 8,
+  maxContextBytes: 256 * 1024,
+  batchSize: 2,
+  requestTimeoutMs: 1000,
+};
+
+function source(path: string, content: string) {
+  return { path, content, part: 1, parts: 1, truncated: false };
+}
+
+function answer(request: JevRequest): JevResponse {
+  return {
+    model: request.model,
+    usage: { input_tokens: requestBytes(request), output_tokens: 10 },
+    answers: Object.fromEntries(
+      Object.keys(request.questions).map((id) => [id, { type: "noul", noul: 0.1 }]),
+    ),
+  };
+}
 
 const request: JevRequest = {
   model: "jev-latest",
@@ -106,7 +144,7 @@ test("extractFindings ignores no-supported-bughunt choices", () => {
   );
 });
 
-test("deep modes suppress generic leads when their category says no supported result", () => {
+test("a null category cannot suppress a strong focused yes/no answer", () => {
   const deepRequest: JevRequest = {
     model: "jev-test",
     state: { review_mode: "optimize" },
@@ -117,13 +155,18 @@ test("deep modes suppress generic leads when their category says no supported re
         instructions: "Which opportunity?",
         criteria: {},
       },
+      control: {
+        type: "noul",
+        instructions: "Does the supplied evidence substantiate the control claim?",
+      },
     },
   };
   const response: JevResponse = {
     model: "jev-test",
     usage: { input_tokens: 1, output_tokens: 1 },
     answers: {
-      hotspot: { type: "noul", noul: 0.74 },
+      hotspot: { type: "noul", noul: 0.81 },
+      control: { type: "noul", noul: 0.12 },
       category: {
         type: "choice",
         choice: "no_supported_optimization",
@@ -133,7 +176,11 @@ test("deep modes suppress generic leads when their category says no supported re
     },
   };
 
-  assert.deepEqual(extractFindings("resources", deepRequest, response, 0.3, "response.json"), []);
+  const findings = extractFindings("resources", deepRequest, response, 0.7, "response.json");
+  assert.deepEqual(
+    findings.map(({ probability, control }) => [probability, control]),
+    [[0.81, 0.12]],
+  );
 });
 
 test("dry run writes requests without reading a key or making a request", async () => {
@@ -287,6 +334,130 @@ test("bughunt requests include focus and require concrete probe hypotheses", () 
     bughunt.questions.authority_invariant?.instructions,
     "Does the supplied change contain a concrete case that can return the wrong observable result or status?",
   );
+});
+
+test("a protocol focus produces protocol questions and no implied planner evidence", () => {
+  const scope = { ...context, focus: "COPY protocol", files: [source("src/pgwire/copy.rs", "")] };
+  const request = buildRequest("bughunt", "semantics", scope, "jev-test");
+  assert.equal(plannerEvidence(scope), false);
+  assert.match(
+    request.questions.authority_invariant?.instructions ?? "",
+    /COPY protocol.*pgwire\/copy\.rs.*message sequence/,
+  );
+  assert.equal(plannerEvidence({ ...scope, files: [source("src/query/planner.rs", "")] }), true);
+});
+
+test("an oversized 144-file patch retains every source and diff under the request budget", async () => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "jev-review-batches-"));
+  const files = Array.from({ length: 144 }, (_, index) =>
+    source(`src/module-${index}.ts`, "code\n".repeat(1000)),
+  );
+  const diff = files.map(({ path }) => source(path, "+changed\n".repeat(400)));
+  const contract = source("contract.md", "Every change preserves behavior.");
+  const budget = 16_000;
+  const report = await review(
+    "adversarial-review",
+    { ...context, files, diff, contracts: [contract], focus: "preserve ordering" },
+    ["semantics"],
+    { ...settings, outputDir, maxContextBytes: budget, dryRun: true },
+  );
+  const requests: JevRequest[] = await Promise.all(
+    report.results.map(async ({ requestFile }) => JSON.parse(await readFile(requestFile, "utf8"))),
+  );
+  assert.ok(requests.length > 1);
+  assert.ok(requests.every((request) => requestBytes(request) <= budget));
+  assert.deepEqual(
+    requests.flatMap(({ state }) => state.changed_files),
+    files,
+  );
+  assert.deepEqual(
+    requests.flatMap(({ state }) => state.diff),
+    diff,
+  );
+  assert.ok(
+    requests.every(({ state }) => JSON.stringify(state.contracts) === JSON.stringify([contract])),
+  );
+});
+
+test("a failed lens keeps receipts and does not prevent later lenses from running", async () => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "jev-review-lenses-"));
+  const report = await review(
+    "code",
+    context,
+    ["planner", "semantics", "tests"],
+    { ...settings, outputDir },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        if (request.state.review_lens === "semantics") throw new Error("failed lens");
+        return answer(request);
+      },
+    },
+  );
+  assert.deepEqual(
+    report.results.map(({ lens, error }) => ({ lens, error })),
+    [
+      { lens: "planner", error: null },
+      { lens: "semantics", error: "failed lens" },
+      { lens: "tests", error: null },
+    ],
+  );
+  for (const result of report.results) await readFile(result.requestFile);
+  assert.match(await readFile(report.results[1]!.errorFile!, "utf8"), /failed lens/);
+  await readFile(report.results[2]!.responseFile!);
+});
+
+test("structured ranking slices keep complete candidate records", async () => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "jev-review-ranking-"));
+  const items = Array.from({ length: 90 }, (_, index) => ({
+    id: index + 1,
+    title: `Item ${index + 1}`,
+    body: "One issue with supporting evidence. ".repeat(12),
+  }));
+  const report = await review(
+    "prioritize",
+    { ...context, files: [source("issues.json", JSON.stringify({ items }))] },
+    ["ranking"],
+    { ...settings, outputDir, maxContextBytes: 6000, dryRun: true },
+  );
+  assert.ok(report.results.length > 1);
+  const requests: JevRequest[] = await Promise.all(
+    report.results.map(async ({ requestFile }) => JSON.parse(await readFile(requestFile, "utf8"))),
+  );
+  const candidateIds = requests.flatMap(({ questions }) =>
+    questions.next_item?.type === "choice" ? Object.keys(questions.next_item.criteria) : [],
+  );
+  assert.deepEqual(
+    candidateIds,
+    items.map(({ id }) => `candidate_${id}`),
+  );
+});
+
+test("a TypeSafe token rejection is retried with smaller slices", async () => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "jev-review-retry-"));
+  const files = ["one.ts", "two.ts"].map((name) => source(name, "code\n".repeat(300)));
+  const report = await review(
+    "code",
+    { ...context, files },
+    ["tests"],
+    { ...settings, outputDir },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        if ((request.state.changed_files as unknown[]).length > 1)
+          throw new Error("TypeSafe returned HTTP 400: max_tokens_exceeded");
+        return answer(request);
+      },
+    },
+  );
+  assert.equal(report.results[0]?.retried, true);
+  assert.deepEqual(
+    [...new Set(report.results.slice(1).flatMap(({ files }) => files))],
+    ["one.ts", "two.ts"],
+  );
+  assert.ok(report.results.slice(1).every(({ error }) => error === null));
 });
 
 test("optimize requests require measurable hot-path evidence", () => {
