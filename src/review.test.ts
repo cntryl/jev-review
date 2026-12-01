@@ -60,6 +60,45 @@ test("extractFindings ignores below-threshold and no-defect choice answers", () 
   assert.deepEqual(extractFindings("tests", request, response, 0.3, "response.json"), []);
 });
 
+test("extractFindings ignores no-supported-bughunt choices", () => {
+  const response: JevResponse = {
+    model: "jev-test",
+    usage: { input_tokens: 1, output_tokens: 1 },
+    answers: {
+      category: {
+        type: "choice",
+        choice: "no_supported_defect",
+        confidence: 0.8,
+        probabilities: {
+          invariant_violation: 0.2,
+          no_supported_defect: 0.8,
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(
+    extractFindings(
+      "semantics",
+      {
+        model: "jev-test",
+        state: {},
+        questions: {
+          category: {
+            type: "choice",
+            instructions: "Which defect?",
+            criteria: {},
+          },
+        },
+      },
+      response,
+      0.3,
+      "response.json",
+    ),
+    [],
+  );
+});
+
 test("dry run writes requests without reading a key or making a request", async () => {
   const output = await mkdtemp(path.join(os.tmpdir(), "jev-review-"));
   const report = await review(

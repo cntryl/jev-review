@@ -137,7 +137,7 @@ export function extractFindings(
     const probability = answer.probabilities[answer.choice] ?? 0;
     if (
       !answer.choice.startsWith("no_material_") &&
-      answer.choice !== "no_supported_choice" &&
+      !answer.choice.startsWith("no_supported_") &&
       probability >= threshold
     ) {
       findings.push({
