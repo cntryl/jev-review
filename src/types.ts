@@ -1,0 +1,119 @@
+export type ReviewMode = "code" | "issue" | "document" | "prioritize";
+
+export type ReviewLens =
+  | "planner"
+  | "semantics"
+  | "resources"
+  | "tests"
+  | "scope"
+  | "evidence"
+  | "acceptance"
+  | "dependencies"
+  | "accuracy"
+  | "consistency"
+  | "clarity"
+  | "operator_expectations"
+  | "impact"
+  | "readiness"
+  | "ranking";
+
+export interface NoulQuestion {
+  type: "noul";
+  instructions: string;
+}
+
+export interface ChoiceQuestion {
+  type: "choice";
+  instructions: string;
+  criteria: Record<string, string>;
+}
+
+export type JevQuestion = NoulQuestion | ChoiceQuestion;
+
+export interface JevRequest {
+  model: string;
+  state: Record<string, unknown>;
+  questions: Record<string, JevQuestion>;
+}
+
+export interface NoulAnswer {
+  type: "noul";
+  noul: number;
+}
+
+export interface ChoiceAnswer {
+  type: "choice";
+  choice: string;
+  confidence: number;
+  probabilities: Record<string, number>;
+}
+
+export type JevAnswer = NoulAnswer | ChoiceAnswer;
+
+export interface JevResponse {
+  model: string;
+  answers: Record<string, JevAnswer>;
+  usage: {
+    input_tokens: number;
+    output_tokens: number;
+  };
+}
+
+export interface SourceFile {
+  path: string;
+  content: string;
+  truncated: boolean;
+  part: number;
+  parts: number;
+}
+
+export interface ReviewContext {
+  repository: string;
+  base: string;
+  head: string;
+  diff: SourceFile[];
+  files: SourceFile[];
+  contracts: SourceFile[];
+}
+
+export interface ReviewOptions {
+  model: string;
+  threshold: number;
+  outputDir: string;
+  dryRun: boolean;
+  maxFileBytes: number;
+  maxDiffBytes: number;
+  maxFileChunks: number;
+  maxContextBytes: number;
+  batchSize: number;
+  requestTimeoutMs: number;
+}
+
+export interface Finding {
+  lens: ReviewLens;
+  question: string;
+  type: JevAnswer["type"];
+  probability: number;
+  answer: string;
+  responseFile: string;
+}
+
+export interface LensResult {
+  lens: ReviewLens;
+  requestFile: string;
+  responseFile: string | null;
+  response: JevResponse | null;
+  findings: Finding[];
+}
+
+export interface ReviewReport {
+  mode: ReviewMode;
+  repository: string;
+  base: string;
+  head: string;
+  threshold: number;
+  generatedAt: string;
+  results: LensResult[];
+  findings: Finding[];
+  dryRun: boolean;
+}

@@ -1,0 +1,49 @@
+{
+  "name": "@cntryl/jev-review",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Typed adversarial code, issue, document, and backlog reviews powered by TypeSafe Jev",
+  "homepage": "https://github.com/cntryl/jev-review",
+  "bugs": {
+    "url": "https://github.com/cntryl/jev-review/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cntryl/jev-review.git"
+  },
+  "bin": {
+    "jev-review": "dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "scripts": {
+    "lint": "vp lint",
+    "fmt": "vp fmt",
+    "check": "vp check --deny-warnings",
+    "build": "vp pack",
+    "pack": "vp pack",
+    "test": "vp test run",
+    "bench": "vp test bench --run",
+    "ci": "vp check --deny-warnings && vp test run && vp test bench --run && vp pack"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "publint": "^0.3.25",
+    "typescript": "^5.8.3",
+    "unplugin-unused": "^0.6.0",
+    "vite-plus": "1.8.0"
+  },
+  "overrides": {
+    "vite": "npm:@voidzero-dev/vite-plus-core@8.3.8001",
+    "vitest": "5.1.1"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "packageManager": "npm@12.0.2"
+}
