@@ -143,3 +143,49 @@ test("backlog ranking selects among supplied structured candidates", () => {
     candidate_19: "19: Qualify vector search",
   });
 });
+
+test("bughunt requests include focus and require concrete probe hypotheses", () => {
+  const bughunt = buildRequest(
+    "bughunt",
+    "semantics",
+    {
+      repository: "test/repo",
+      base: "main",
+      head: "HEAD",
+      diff: [],
+      files: [],
+      contracts: [],
+      focus: "column-storage",
+    },
+    "jev-latest",
+  );
+
+  assert.equal(bughunt.state.focus, "column-storage");
+  assert.match(String(bughunt.state.invariant_required), /trigger.*invariant.*probe/i);
+  assert.equal(bughunt.questions.authority_invariant?.type, "noul");
+  assert.notEqual(
+    bughunt.questions.authority_invariant?.instructions,
+    "Does the supplied change contain a concrete case that can return the wrong observable result or status?",
+  );
+});
+
+test("adversarial review asks for an exact patch counterexample", () => {
+  const reviewRequest = buildRequest(
+    "adversarial-review",
+    "planner",
+    {
+      repository: "test/repo",
+      base: "main",
+      head: "HEAD",
+      diff: [],
+      files: [],
+      contracts: [],
+      focus: "column-join-plan",
+    },
+    "jev-latest",
+  );
+
+  assert.equal(reviewRequest.state.focus, "column-join-plan");
+  assert.match(String(reviewRequest.state.review_intent), /counterexample|frozen diff/i);
+  assert.equal(reviewRequest.questions.counterexample?.type, "noul");
+});

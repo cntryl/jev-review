@@ -7,6 +7,7 @@ import type { ReviewContext, ReviewLens, ReviewMode } from "./types.js";
 
 interface CliOptions {
   mode: ReviewMode;
+  focus?: string;
   base: string;
   head: string;
   diffFile?: string;
@@ -32,6 +33,22 @@ const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example:
     evidence:
       "Provide a base/head diff or an explicit --diff file. Changed source is inferred; add --file for evidence outside the diff.",
     example: "jev-review code . --base origin/main --head HEAD --contract docs/product-contract.md",
+  },
+  bughunt: {
+    summary:
+      "Deep hypothesis-driven hunt for invariant, boundary, failure-atomicity and recovery defects.",
+    evidence:
+      "Require --focus <subsystem> and at least one --contract. Supply a diff or explicit source; every positive lead must name a trigger, invariant and probe.",
+    example:
+      "jev-review bughunt . --focus column-storage --contract docs/columnar-table-contract.md",
+  },
+  "adversarial-review": {
+    summary:
+      "Challenge a frozen implementation diff against its exact purpose, acceptance contract and tests.",
+    evidence:
+      "Require a source diff and at least one --contract. Use --focus to state the claim being disproved.",
+    example:
+      "jev-review adversarial-review . --base origin/main --head HEAD --focus column-join-plan --contract docs/columnar-table-contract.md",
   },
   issue: {
     summary: "Review issue scope, deterministic evidence, acceptance criteria, and dependencies.",
@@ -70,15 +87,18 @@ Example:
     : `
 Commands:
   code                    Review a Git diff and its source (default review mode)
+  bughunt                 Deep focused invariant and failure-boundary hunt
+  adversarial-review      Challenge a frozen diff for concrete counterexamples
   issue                   Review issue scope, evidence, acceptance and dependencies
   document                Review documentation accuracy, consistency and reader impact
   prioritize              Compare backlog evidence and recommend a next slice
   describe                Emit machine-readable local usage and guardrails
 `;
-  return `jev-review <code|issue|document|prioritize> [repository]
+  return `jev-review <code|bughunt|adversarial-review|issue|document|prioritize> [repository]
 ${modeSection}
 Options:
   --mode <name>           Mode when using the 'review' alias
+  --focus <subsystem>     Required subsystem focus for bughunt mode
   --base <ref>            Base Git ref (default: HEAD)
   --head <ref>            Head Git ref (default: WORKTREE)
   --diff <file>           Read an existing unified/binary diff
@@ -131,7 +151,13 @@ function parseMode(command: string | undefined): ReviewMode {
   if (command === "review" || command === "code" || command === undefined) {
     return "code";
   }
-  if (command === "issue" || command === "document" || command === "prioritize") {
+  if (
+    command === "bughunt" ||
+    command === "adversarial-review" ||
+    command === "issue" ||
+    command === "document" ||
+    command === "prioritize"
+  ) {
     return command;
   }
   return fail(`unknown command '${command}'`);
@@ -191,6 +217,9 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
         }
         options.mode = mode;
         options.lenses = defaultLenses[mode];
+        break;
+      case "--focus":
+        options.focus = take(args, index++);
         break;
       case "--diff":
         options.diffFile = take(args, index++);
@@ -286,7 +315,19 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
 }
 
 function validateReviewContext(options: CliOptions, context: ReviewContext): void {
-  if (options.mode !== "code" && context.files.length === 0) {
+  if (
+    (options.mode === "bughunt" || options.mode === "adversarial-review") &&
+    (!options.focus?.trim() || options.contracts.length === 0)
+  ) {
+    fail(`${options.mode} requires --focus <subsystem or claim> and at least one --contract`);
+  }
+  context.focus = options.focus;
+  if (
+    options.mode !== "code" &&
+    options.mode !== "bughunt" &&
+    options.mode !== "adversarial-review" &&
+    context.files.length === 0
+  ) {
     fail(`mode '${options.mode}' requires at least one --file evidence input`);
   }
   if (options.mode === "prioritize" && candidateLabels(context.files).length === 0) {
@@ -295,7 +336,9 @@ function validateReviewContext(options: CliOptions, context: ReviewContext): voi
     );
   }
   if (
-    options.mode === "code" &&
+    (options.mode === "code" ||
+      options.mode === "bughunt" ||
+      options.mode === "adversarial-review") &&
     context.files.length === 0 &&
     !context.diff.some((part) => part.content.trim().length > 0)
   ) {
@@ -314,6 +357,20 @@ function agentDescription(): Record<string, unknown> {
         recommended: ["--contract <contract>"],
         example:
           "jev-review code . --base origin/main --head HEAD --contract docs/product-contract.md",
+      },
+      bughunt: {
+        lenses: defaultLenses.bughunt,
+        required: ["--focus <subsystem>", "--contract <authoritative invariant>"],
+        recommended: ["--file <focused caller/callee source>", "--lens <focused lens csv>"],
+        example:
+          "jev-review bughunt . --focus column-storage --contract docs/columnar-table-contract.md",
+      },
+      "adversarial-review": {
+        lenses: defaultLenses["adversarial-review"],
+        required: ["--focus <claim>", "--contract <acceptance contract>", "frozen diff"],
+        recommended: ["--file <focused caller/callee source>"],
+        example:
+          "jev-review adversarial-review . --base origin/main --head HEAD --focus column-join-plan --contract docs/columnar-table-contract.md",
       },
       issue: {
         lenses: defaultLenses.issue,
@@ -364,7 +421,10 @@ async function main(): Promise<void> {
     base: options.base,
     head: options.head,
     diffFile: options.diffFile,
-    includeDiff: options.mode === "code",
+    includeDiff:
+      options.mode === "code" ||
+      options.mode === "bughunt" ||
+      options.mode === "adversarial-review",
     files: options.files,
     contracts: options.contracts,
     maxFileBytes: options.maxFileBytes,

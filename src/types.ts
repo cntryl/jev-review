@@ -1,4 +1,10 @@
-export type ReviewMode = "code" | "issue" | "document" | "prioritize";
+export type ReviewMode =
+  | "code"
+  | "bughunt"
+  | "adversarial-review"
+  | "issue"
+  | "document"
+  | "prioritize";
 
 export type ReviewLens =
   | "planner"
@@ -74,6 +80,7 @@ export interface ReviewContext {
   diff: SourceFile[];
   files: SourceFile[];
   contracts: SourceFile[];
+  focus?: string;
 }
 
 export interface ReviewOptions {

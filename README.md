@@ -3,6 +3,8 @@
 Local TypeScript CLI for typed Jev reviews of:
 
 - `code`: planner/runtime parity, semantics, resources, and test strength
+- `bughunt`: deep invariant, composition, failure-atomicity, and recovery probes
+- `adversarial-review`: concrete counterexamples against a frozen implementation diff
 - `issue`: scope, deterministic evidence, acceptance criteria, and dependencies
 - `document`: factual accuracy, consistency, clarity, and operator expectations
 - `prioritize`: impact, readiness, dependency order, and next-slice rationale
@@ -58,6 +60,35 @@ jev-review code /path/to/repo \
   --head HEAD \
   --contract docs/product-contract.md
 ```
+
+Run a focused deep bug hunt:
+
+```sh
+jev-review bughunt /path/to/repo \
+  --focus column-storage \
+  --base origin/main \
+  --head HEAD \
+  --contract docs/columnar-table-contract.md
+```
+
+`bughunt` requires a named subsystem and an authoritative contract. Its
+positive leads are hypotheses to probe: each must identify a concrete trigger,
+the violated invariant, and a deterministic test or source check. It is not a
+generic “review this code” prompt.
+
+Challenge a frozen implementation:
+
+```sh
+jev-review adversarial-review /path/to/repo \
+  --base origin/main \
+  --head HEAD \
+  --focus column-join-plan \
+  --contract docs/columnar-table-contract.md
+```
+
+`adversarial-review` attacks the exact patch and its tests. Its leads must be
+counterexamples or test mutations with expected and actual observations, not
+generic redesign advice.
 
 Review an issue body or saved GitHub evidence:
 

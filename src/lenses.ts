@@ -152,6 +152,199 @@ const codeLenses: Partial<Record<ReviewLens, LensDefinition>> = {
   },
 };
 
+const bughuntCategories = {
+  invariant_violation:
+    "A concrete input or state transition violates an explicit authority, ownership, identity or visibility invariant.",
+  partial_publication:
+    "A failure boundary can publish, expose or retain part of an operation that must be atomic.",
+  boundary_mismatch:
+    "Composed planner, executor, storage, protocol or lifecycle boundaries disagree about one concrete shape.",
+  recovery_mismatch:
+    "Restart, retry, replay, rollback or stale-state behavior differs from the durable contract.",
+  control_gap:
+    "A bounded operation skips memory admission, cancellation, timeout or cleanup at a concrete boundary.",
+  test_blind_spot:
+    "Existing tests can pass because the triggering source state or observation is absent.",
+  no_supported_defect:
+    "The supplied focused evidence does not support a concrete defect hypothesis.",
+};
+
+const bughuntLenses: Partial<Record<ReviewLens, LensDefinition>> = {
+  semantics: {
+    instructions:
+      "Hunt invariants in the named subsystem. For every positive lead, identify in the supplied source a concrete triggering state or input and the exact invariant it violates. Ignore undocumented parity and performance-only concerns.",
+    questions: {
+      authority_invariant: {
+        type: "noul",
+        instructions:
+          "Is there a concrete state transition or read shape in the focused subsystem that can expose a value from the wrong authority, identity, version or ownership domain?",
+      },
+      zero_null_identity: {
+        type: "noul",
+        instructions:
+          "Is there a concrete empty, zero, NULL, absent, deleted or retired-state case that follows a code path different from the selected contract and produces wrong visible behavior?",
+      },
+      invariant_category: {
+        type: "choice",
+        instructions:
+          "Which defect hypothesis is best supported by a concrete source path and trigger?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+  planner: {
+    instructions:
+      "Compose planner, EXPLAIN and runtime boundaries adversarially. Find one concrete source shape for which eligibility, row/source budget, traversal, snapshot or overlay selection disagrees.",
+    questions: {
+      dispatch_mismatch: {
+        type: "noul",
+        instructions:
+          "Is there a concrete query/source shape where the selected plan, diagnostic path or eligibility helper claims one path while execution dispatch or a higher-precedence helper uses another?",
+      },
+      rewrite_context_loss: {
+        type: "noul",
+        instructions:
+          "Can an alias, qualification, pushed predicate, CTE, lateral source, ordering, limit, parameter or transaction overlay remove context needed by the optimized path while eligibility still accepts it?",
+      },
+      composition_category: {
+        type: "choice",
+        instructions: "Which concrete boundary-composition defect is best supported by the source?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+  resources: {
+    instructions:
+      "Trace one concrete admission, allocation, handoff and cleanup sequence across success, denial and cancellation. Count retained old/new overlap and the last live owner, not merely one allocation request.",
+    questions: {
+      failure_overlap: {
+        type: "noul",
+        instructions:
+          "Is there a concrete resource-denial or cancellation point after allocation but before handoff where retained old/new overlap, partial output or worker ownership is not admitted and cleaned up?",
+      },
+      publication_after_failure: {
+        type: "noul",
+        instructions:
+          "Can a later control check, storage error or retry occur after a metric, cache, plan status, output or persistent mutation has already been published as successful?",
+      },
+      resource_category: {
+        type: "choice",
+        instructions:
+          "Which concrete resource or failure-atomicity defect is best supported by the code?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+  tests: {
+    instructions:
+      "Find a deterministic probe that would fail if the strongest invariant is broken. Prefer exact result/state, failure SQLSTATE, resource boundary and post-restart observations over timing.",
+    questions: {
+      oracle_escape: {
+        type: "noul",
+        instructions:
+          "Can a concrete missing, duplicate, misordered, stale, corrupt or partially published result still satisfy the supplied test oracle?",
+      },
+      restart_retry_boundary: {
+        type: "noul",
+        instructions:
+          "Is there an untested concrete transition across rollback, retry, reopen/restart, replay, stale cache/index, interrupted refresh or transaction overlay that can invalidate the invariant?",
+      },
+      probe_category: {
+        type: "choice",
+        instructions: "Which focused executable probe is most likely to expose a real defect?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+};
+
+const adversarialReviewLenses: Partial<Record<ReviewLens, LensDefinition>> = {
+  planner: {
+    instructions:
+      "Challenge an exact frozen diff. Find a concrete counterexample where the implemented plan claims, eligibility, or dispatch disagrees with runtime behavior. A generic concern is not a finding.",
+    questions: {
+      counterexample: {
+        type: "noul",
+        instructions:
+          "Does the exact diff admit a concrete query or source shape where EXPLAIN/planning selects a path that runtime cannot or does not take?",
+      },
+      unsupported_assumption: {
+        type: "noul",
+        instructions:
+          "Does the diff depend on an unstated assumption about aliasing, source order, parameters, overlays, traversal, limits or configuration?",
+      },
+      defect_category: {
+        type: "choice",
+        instructions: "Which concrete patch defect is best supported?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+  semantics: {
+    instructions:
+      "Try to disprove the patch's stated purpose using the supplied acceptance contract and exact source. Require a triggering input, violated invariant and expected-vs-actual observation.",
+    questions: {
+      wrong_observable: {
+        type: "noul",
+        instructions:
+          "Is there a concrete input for which this exact patch returns, stores, recovers or diagnoses a different observable than the supplied contract?",
+      },
+      regression_path: {
+        type: "noul",
+        instructions:
+          "Does the patch regress an unchanged supported path because of shared helpers, altered dispatch, widened eligibility or moved ownership?",
+      },
+      defect_category: {
+        type: "choice",
+        instructions: "Which source-backed counterexample is strongest?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+  resources: {
+    instructions:
+      "Review only the frozen patch's changed ownership, cancellation, deadline, reservation and publication boundaries. Treat unrelated pre-existing behavior as out of scope.",
+    questions: {
+      changed_failure_path: {
+        type: "noul",
+        instructions:
+          "Does the diff introduce a concrete failure or cancellation point where a reservation, worker, owner, metric or partial output is mishandled?",
+      },
+      changed_plan_side_effect: {
+        type: "noul",
+        instructions:
+          "Can a planning or eligibility call added by this diff mutate state, admit work, or fail differently before execution?",
+      },
+      defect_category: {
+        type: "choice",
+        instructions: "Which changed-path defect is strongest?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+  tests: {
+    instructions:
+      "Attack the patch's regression test. Find a concrete mutation that changes behavior but leaves the test green.",
+    questions: {
+      test_can_pass: {
+        type: "noul",
+        instructions:
+          "Can the exact test pass with wrong rows, the wrong access path, a partial result, or a changed failure boundary that matters to the acceptance contract?",
+      },
+      missing_counterexample: {
+        type: "noul",
+        instructions:
+          "Is a concrete neighboring shape absent that would distinguish the patch's correct implementation from a weaker or over-broad one?",
+      },
+      defect_category: {
+        type: "choice",
+        instructions: "Which test mutation is most likely to expose a real defect?",
+        criteria: bughuntCategories,
+      },
+    },
+  },
+};
+
 const issueLenses: Partial<Record<ReviewLens, LensDefinition>> = {
   scope: {
     instructions:
@@ -395,6 +588,8 @@ const prioritizeLenses: Partial<Record<ReviewLens, LensDefinition>> = {
 
 export const lensDefinitions: Record<ReviewMode, Partial<Record<ReviewLens, LensDefinition>>> = {
   code: codeLenses,
+  bughunt: bughuntLenses,
+  "adversarial-review": adversarialReviewLenses,
   issue: issueLenses,
   document: documentLenses,
   prioritize: prioritizeLenses,
@@ -402,6 +597,8 @@ export const lensDefinitions: Record<ReviewMode, Partial<Record<ReviewLens, Lens
 
 export const defaultLenses: Record<ReviewMode, ReviewLens[]> = {
   code: ["planner", "semantics", "resources", "tests"],
+  bughunt: ["planner", "semantics", "resources", "tests"],
+  "adversarial-review": ["planner", "semantics", "resources", "tests"],
   issue: ["scope", "evidence", "acceptance", "dependencies"],
   document: ["accuracy", "consistency", "clarity", "operator_expectations"],
   prioritize: ["impact", "readiness", "dependencies", "ranking"],

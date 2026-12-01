@@ -38,6 +38,11 @@ export function buildRequest(
       repository: context.repository,
       base: context.base,
       head: context.head,
+      focus: context.focus ?? "unspecified",
+      invariant_required:
+        mode === "bughunt"
+          ? "Every positive lead must name a concrete triggering input/state, the violated invariant, and one deterministic executable probe. Do not report a generic risk."
+          : undefined,
       diff: context.diff,
       changed_files: context.files,
       contracts: context.contracts,
