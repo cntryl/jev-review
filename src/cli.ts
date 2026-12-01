@@ -1,8 +1,16 @@
 #!/usr/bin/env node
 import path from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createReviewContext } from "./git.js";
 import { defaultLenses } from "./lenses.js";
 import { candidateLabels, review } from "./review.js";
+import {
+  applyBacklogPlan,
+  buildBacklogPlan,
+  fetchBacklog,
+  normalizeBacklogEvidence,
+} from "./backlog.js";
+import type { BacklogPlan } from "./backlog.js";
 import type { ReviewContext, ReviewLens, ReviewMode } from "./types.js";
 
 interface CliOptions {
@@ -25,6 +33,11 @@ interface CliOptions {
   maxContextBytes: number;
   batchSize: number;
   requestTimeoutMs: number;
+  githubRepo?: string;
+  backlogState: "open" | "closed" | "all";
+  backlogLimit: number;
+  backlogPlanFile?: string;
+  applyPlanFile?: string;
 }
 
 const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example: string }> = {
@@ -41,6 +54,13 @@ const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example:
       "Require --focus <subsystem> and at least one --contract. Supply a diff or explicit source; every positive lead must name a trigger, invariant and probe.",
     example:
       "jev-review bughunt . --focus column-storage --contract docs/columnar-table-contract.md",
+  },
+  optimize: {
+    summary:
+      "Find a measurable optimization in one named hot path while preserving output and failure behavior.",
+    evidence:
+      "Require --focus <hot path> and at least one --contract. Supply a diff or focused source plus a benchmark or workload bound.",
+    example: "jev-review optimize . --focus backlog-apply --contract docs/backlog-contract.md",
   },
   "adversarial-review": {
     summary:
@@ -72,6 +92,13 @@ const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example:
     example:
       "jev-review prioritize . --file target/open-issues.json --contract docs/product-roadmap.md",
   },
+  backlog: {
+    summary:
+      "Triage a GitHub issue backlog and plan P0-P3 priorities, labels, dependencies and milestones.",
+    evidence:
+      "Fetch issues from GitHub with --github-repo, or supply saved --file evidence. Use --dry-run before approved mutations.",
+    example: "jev-review backlog . --github-repo owner/repo --limit 10000 --dry-run",
+  },
 };
 
 function usage(mode?: ReviewMode): string {
@@ -88,22 +115,29 @@ Example:
 Commands:
   code                    Review a Git diff and its source (default review mode)
   bughunt                 Deep focused invariant and failure-boundary hunt
+  optimize                Find measurable hot-path and resource optimizations
   adversarial-review      Challenge a frozen diff for concrete counterexamples
   issue                   Review issue scope, evidence, acceptance and dependencies
   document                Review documentation accuracy, consistency and reader impact
   prioritize              Compare backlog evidence and recommend a next slice
+  backlog                 Triage and organize a GitHub issue backlog
   describe                Emit machine-readable local usage and guardrails
 `;
-  return `jev-review <code|bughunt|adversarial-review|issue|document|prioritize> [repository]
+  return `jev-review <code|bughunt|optimize|adversarial-review|issue|document|prioritize|backlog> [repository]
 ${modeSection}
 Options:
   --mode <name>           Mode when using the 'review' alias
-  --focus <subsystem>     Required subsystem focus for bughunt mode
+  --focus <subsystem>     Required subsystem or hot-path focus
   --base <ref>            Base Git ref (default: HEAD)
   --head <ref>            Head Git ref (default: WORKTREE)
   --diff <file>           Read an existing unified/binary diff
   --file <path>           Add a source or evidence file (repeatable)
   --contract <path>       Add an acceptance contract or design doc (repeatable)
+  --github-repo <owner/repo> Fetch backlog issues from GitHub
+  --state <open|closed|all> GitHub issue state (default: open)
+  --limit <n>             Maximum GitHub issues to fetch (default: 10000)
+  --plan <path>           Write the generated backlog plan to a path
+  --apply <path>          Apply an explicitly approved backlog plan
   --lens <csv>            Override the mode's default lenses
   --model <name>          TypeSafe model alias (default: jev-latest)
   --threshold <number>    Finding probability threshold (default: 0.30)
@@ -153,10 +187,12 @@ function parseMode(command: string | undefined): ReviewMode {
   }
   if (
     command === "bughunt" ||
+    command === "optimize" ||
     command === "adversarial-review" ||
     command === "issue" ||
     command === "document" ||
-    command === "prioritize"
+    command === "prioritize" ||
+    command === "backlog"
   ) {
     return command;
   }
@@ -197,6 +233,8 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
     maxContextBytes: 8 * 1024 * 1024,
     batchSize: 2,
     requestTimeoutMs: 120_000,
+    backlogState: "open",
+    backlogLimit: 10_000,
   };
   for (let index = 1; index < args.length; index += 1) {
     const arg = args[index];
@@ -229,6 +267,26 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
         break;
       case "--contract":
         options.contracts.push(take(args, index++));
+        break;
+      case "--github-repo":
+        options.githubRepo = take(args, index++);
+        break;
+      case "--state": {
+        const state = take(args, index++);
+        if (state !== "open" && state !== "closed" && state !== "all") {
+          fail("backlog state must be open, closed or all");
+        }
+        options.backlogState = state;
+        break;
+      }
+      case "--limit":
+        options.backlogLimit = Number(take(args, index++));
+        break;
+      case "--plan":
+        options.backlogPlanFile = take(args, index++);
+        break;
+      case "--apply":
+        options.applyPlanFile = take(args, index++);
         break;
       case "--lens":
         lensValue = take(args, index++);
@@ -305,6 +363,15 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
   if (!(Number.isSafeInteger(options.maxContextBytes) && options.maxContextBytes > 0)) {
     return fail("max context bytes must be a positive safe integer");
   }
+  if (
+    !(
+      Number.isSafeInteger(options.backlogLimit) &&
+      options.backlogLimit >= 1 &&
+      options.backlogLimit <= 10_000
+    )
+  ) {
+    return fail("backlog limit must be between 1 and 10000");
+  }
   if (lensValue) {
     options.lenses = parseLenses(options.mode, lensValue);
   }
@@ -316,7 +383,9 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
 
 function validateReviewContext(options: CliOptions, context: ReviewContext): void {
   if (
-    (options.mode === "bughunt" || options.mode === "adversarial-review") &&
+    (options.mode === "bughunt" ||
+      options.mode === "optimize" ||
+      options.mode === "adversarial-review") &&
     (!options.focus?.trim() || options.contracts.length === 0)
   ) {
     fail(`${options.mode} requires --focus <subsystem or claim> and at least one --contract`);
@@ -325,10 +394,15 @@ function validateReviewContext(options: CliOptions, context: ReviewContext): voi
   if (
     options.mode !== "code" &&
     options.mode !== "bughunt" &&
+    options.mode !== "optimize" &&
     options.mode !== "adversarial-review" &&
+    options.mode !== "backlog" &&
     context.files.length === 0
   ) {
     fail(`mode '${options.mode}' requires at least one --file evidence input`);
+  }
+  if (options.mode === "backlog" && !options.githubRepo && context.files.length === 0) {
+    fail("backlog requires --github-repo <owner/repo> or at least one --file evidence input");
   }
   if (options.mode === "prioritize" && candidateLabels(context.files).length === 0) {
     fail(
@@ -338,6 +412,7 @@ function validateReviewContext(options: CliOptions, context: ReviewContext): voi
   if (
     (options.mode === "code" ||
       options.mode === "bughunt" ||
+      options.mode === "optimize" ||
       options.mode === "adversarial-review") &&
     context.files.length === 0 &&
     !context.diff.some((part) => part.content.trim().length > 0)
@@ -365,6 +440,12 @@ function agentDescription(): Record<string, unknown> {
         example:
           "jev-review bughunt . --focus column-storage --contract docs/columnar-table-contract.md",
       },
+      optimize: {
+        lenses: defaultLenses.optimize,
+        required: ["--focus <hot path>", "--contract <performance or behavior contract>"],
+        recommended: ["--file <focused source>", "--file <benchmark>", "--threshold 0.70"],
+        example: "jev-review optimize . --focus backlog-apply --contract docs/backlog-contract.md",
+      },
       "adversarial-review": {
         lenses: defaultLenses["adversarial-review"],
         required: ["--focus <claim>", "--contract <acceptance contract>", "frozen diff"],
@@ -391,6 +472,12 @@ function agentDescription(): Record<string, unknown> {
         example:
           "jev-review prioritize . --file target/open-issues.json --contract docs/product-roadmap.md",
       },
+      backlog: {
+        lenses: defaultLenses.backlog,
+        required: "--github-repo <owner/repo> or --file <saved backlog JSON>",
+        recommended: ["--state open", "--limit 10000", "--contract <roadmap>"],
+        example: "jev-review backlog . --github-repo owner/repo --limit 10000 --dry-run",
+      },
     },
     defaults: {
       threshold: 0.3,
@@ -414,8 +501,53 @@ function agentDescription(): Record<string, unknown> {
   };
 }
 
+function backlogIssuesFromContext(context: ReviewContext) {
+  const evidence: unknown[] = [];
+  for (const file of context.files) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(file.content);
+    } catch {
+      continue;
+    }
+    evidence.push(parsed);
+  }
+  return normalizeBacklogEvidence(evidence);
+}
+
 async function main(): Promise<void> {
   const { repository, options } = parse(process.argv.slice(2));
+  if (options.applyPlanFile) {
+    if (!options.githubRepo) {
+      fail("--apply requires --github-repo <owner/repo>");
+    }
+    const raw = await readFile(options.applyPlanFile, "utf8");
+    const plan = JSON.parse(raw) as BacklogPlan;
+    if (plan.repository !== options.githubRepo) {
+      fail("approved backlog plan repository does not match --github-repo");
+    }
+    const receiptFile = `${options.applyPlanFile}.receipt.json`;
+    const mutations: unknown[] = [];
+    await writeFile(
+      receiptFile,
+      `${JSON.stringify({ repository: options.githubRepo, planHash: plan.planHash, status: "applying", mutations }, null, 2)}\n`,
+    );
+    await applyBacklogPlan(repository, options.githubRepo, plan, {
+      onMutation: async (mutation) => {
+        mutations.push(mutation);
+        await writeFile(
+          receiptFile,
+          `${JSON.stringify({ repository: options.githubRepo, planHash: plan.planHash, status: "applying", mutations }, null, 2)}\n`,
+        );
+      },
+    });
+    await writeFile(
+      receiptFile,
+      `${JSON.stringify({ repository: options.githubRepo, planHash: plan.planHash, status: "complete", mutations }, null, 2)}\n`,
+    );
+    process.stdout.write(`Applied approved backlog plan ${options.applyPlanFile}\n`);
+    return;
+  }
   const context = await createReviewContext({
     repository,
     base: options.base,
@@ -424,6 +556,7 @@ async function main(): Promise<void> {
     includeDiff:
       options.mode === "code" ||
       options.mode === "bughunt" ||
+      options.mode === "optimize" ||
       options.mode === "adversarial-review",
     files: options.files,
     contracts: options.contracts,
@@ -432,7 +565,34 @@ async function main(): Promise<void> {
     maxFileChunks: options.maxFileChunks,
     maxContextBytes: options.maxContextBytes,
   });
+  if (options.mode === "backlog" && options.githubRepo) {
+    const issues = await fetchBacklog(
+      repository,
+      options.githubRepo,
+      options.backlogLimit,
+      options.backlogState,
+    );
+    context.files.push({
+      path: `${options.githubRepo}-issues.json`,
+      content: JSON.stringify(issues),
+      truncated: false,
+      part: 1,
+      parts: 1,
+    });
+  }
   validateReviewContext(options, context);
+  if (options.mode === "backlog") {
+    const repo = options.githubRepo ?? context.repository;
+    const plan = buildBacklogPlan(repo, backlogIssuesFromContext(context), {
+      state: options.backlogState,
+      limit: options.backlogLimit,
+    });
+    const planPath = path.resolve(
+      options.backlogPlanFile ?? path.join(options.outputDir, "backlog-plan.json"),
+    );
+    await mkdir(path.dirname(planPath), { recursive: true });
+    await writeFile(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+  }
   const report = await review(options.mode, context, options.lenses, options, options.apiKeyFile);
   if (report.dryRun) {
     process.stdout.write(`Wrote ${report.results.length} Jev requests to ${options.outputDir}\n`);

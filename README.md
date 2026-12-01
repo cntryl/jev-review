@@ -4,10 +4,12 @@ Local TypeScript CLI for typed Jev reviews of:
 
 - `code`: planner/runtime parity, semantics, resources, and test strength
 - `bughunt`: deep invariant, composition, failure-atomicity, and recovery probes
+- `optimize`: measurable hot-path, algorithmic, resource, and benchmark probes
 - `adversarial-review`: concrete counterexamples against a frozen implementation diff
 - `issue`: scope, deterministic evidence, acceptance criteria, and dependencies
 - `document`: factual accuracy, consistency, clarity, and operator expectations
 - `prioritize`: impact, readiness, dependency order, and next-slice rationale
+- `backlog`: batched GitHub issue triage with P0-P3, label, dependency, and milestone planning
 
 Jev findings are advisory leads. Source and executable evidence decide whether
 a lead is a real defect. This repository is currently `private` for local
@@ -20,6 +22,8 @@ Local evaluation limitations are intentional:
 - backlog JSON arrays (or `{ "items": [...] }`) can be ranked by concrete
   `number`/`id`/`key` and `title`/`name`; other formats receive rationale review
   but not a named candidate choice;
+- GitHub backlog runs support up to 10,000 open issues; mutation plans require
+  explicit approval and stale snapshots are rejected before writes;
 - a threshold result is a probe to verify, not proof of a defect or priority.
 
 ## Local setup
@@ -76,6 +80,22 @@ positive leads are hypotheses to probe: each must identify a concrete trigger,
 the violated invariant, and a deterministic test or source check. It is not a
 generic “review this code” prompt.
 
+Find measurable optimizations without dropping correctness:
+
+```sh
+jev-review optimize /path/to/repo \
+  --focus backlog-apply \
+  --base origin/main \
+  --head HEAD \
+  --contract docs/backlog-apply-contract.md \
+  --file bench/backlog.bench.ts \
+  --threshold 0.70
+```
+
+`optimize` requires a named hot path and contract. Its positive leads must name
+an exact cost or retained resource, a bounded workload, a source-preserving
+improvement, and a deterministic benchmark or probe.
+
 Challenge a frozen implementation:
 
 ```sh
@@ -115,6 +135,24 @@ jev-review prioritize /path/to/repo \
   --contract docs/product-roadmap.md \
   --contract docs/production-readiness.md
 ```
+
+Triage a live GitHub backlog and write a dry-run plan:
+
+```sh
+jev-review backlog . --github-repo owner/repo --limit 10000 --dry-run \
+  --plan target/jev-review/backlog-plan.json
+```
+
+Apply an explicitly approved plan:
+
+```sh
+jev-review backlog . --github-repo owner/repo \
+  --apply target/jev-review/approved-backlog-plan.json
+```
+
+GitHub apply is currently a manual integration boundary: live mutation
+operations require repository permissions and should be used only after
+dry-run output and stale-snapshot checks are verified.
 
 Review an uncommitted code worktree:
 

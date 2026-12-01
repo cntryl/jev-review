@@ -169,6 +169,21 @@ const bughuntCategories = {
     "The supplied focused evidence does not support a concrete defect hypothesis.",
 };
 
+const optimizeCategories = {
+  avoidable_work:
+    "The hot path repeats computation, I/O, allocation, traversal or conversion that can be removed.",
+  algorithmic_cost:
+    "The hot path uses a higher-complexity strategy than the supplied input bounds require.",
+  peak_resource:
+    "Peak memory, ownership overlap, buffer retention or worker count is materially above the needed result.",
+  contention:
+    "Locking, synchronization, serialization or duplicate work prevents the available concurrency model from progressing.",
+  measurement_gap:
+    "The current benchmark cannot distinguish the proposed optimization or verify that output and failure behavior stayed equal.",
+  no_supported_optimization:
+    "The supplied focused evidence does not support a measurable source-backed optimization.",
+};
+
 const bughuntLenses: Partial<Record<ReviewLens, LensDefinition>> = {
   semantics: {
     instructions:
@@ -253,6 +268,75 @@ const bughuntLenses: Partial<Record<ReviewLens, LensDefinition>> = {
         type: "choice",
         instructions: "Which focused executable probe is most likely to expose a real defect?",
         criteria: bughuntCategories,
+      },
+    },
+  },
+};
+
+const optimizeLenses: Partial<Record<ReviewLens, LensDefinition>> = {
+  planner: {
+    instructions:
+      "Find one measurable optimization in the named hot path. Require an exact repeated operation, input scale, current complexity or allocation, and a deterministic before/after probe. Do not recommend caching, parallelism or rewriting without proving its cost boundary.",
+    questions: {
+      avoidable_hot_path: {
+        type: "noul",
+        instructions:
+          "Does the focused hot path perform repeated traversal, lookup, conversion, allocation or I/O whose result is stable within one execution?",
+      },
+      algorithmic_cost: {
+        type: "noul",
+        instructions:
+          "Does the supplied input bound expose a concrete higher-complexity operation that a source-preserving indexed, incremental or partitioned strategy can reduce?",
+      },
+      optimization_category: {
+        type: "choice",
+        instructions:
+          "Which measurable optimization is best supported by the source and supplied workload?",
+        criteria: optimizeCategories,
+      },
+    },
+  },
+  resources: {
+    instructions:
+      "Measure peak resources and ownership across the whole focused operation, including retained overlap, temporary buffers, worker fan-out, cancellation and cleanup. Preserve correctness and failure atomicity.",
+    questions: {
+      peak_resource_gap: {
+        type: "noul",
+        instructions:
+          "Can the focused operation retain, allocate or duplicate materially more memory, buffers or workers than the final result and active handoff require?",
+      },
+      serialization_gap: {
+        type: "noul",
+        instructions:
+          "Does a lock, serialized handoff or unnecessary synchronous wait keep independent work from using the supported concurrency model?",
+      },
+      resource_category: {
+        type: "choice",
+        instructions:
+          "Which resource optimization is best supported by a concrete bounded workload?",
+        criteria: optimizeCategories,
+      },
+    },
+  },
+  tests: {
+    instructions:
+      "Define the smallest deterministic benchmark and correctness oracle for the proposed optimization. Prefer bounded input sizes, exact operation/resource counts, output equality and failure-path equality over wall-clock-only timing.",
+    questions: {
+      benchmark_oracle_gap: {
+        type: "noul",
+        instructions:
+          "Would the supplied benchmark pass despite the focused hot path still performing its avoidable work?",
+      },
+      equivalence_gap: {
+        type: "noul",
+        instructions:
+          "Can an existing test pass after an optimization changes output, ordering, failure behavior, cancellation or cleanup?",
+      },
+      measurement_category: {
+        type: "choice",
+        instructions:
+          "Which benchmark or correctness oracle gap matters most for this optimization?",
+        criteria: optimizeCategories,
       },
     },
   },
@@ -586,20 +670,79 @@ const prioritizeLenses: Partial<Record<ReviewLens, LensDefinition>> = {
   },
 };
 
+const backlogLenses: Partial<Record<ReviewLens, LensDefinition>> = {
+  labels: {
+    instructions:
+      "Inventory existing repository labels before proposing taxonomy changes. Prefer existing labels and explain every proposed create/add/remove action.",
+    questions: {
+      label_plan_supported: {
+        type: "noul",
+        instructions:
+          "Does the supplied issue and label evidence support a concrete P0-P3, type, area, or workflow label decision without guessing?",
+      },
+      label_category: {
+        type: "choice",
+        instructions: "Which label action is most strongly supported by the issue evidence?",
+        criteria: backlogCategories,
+      },
+    },
+  },
+  milestones: {
+    instructions:
+      "Group issues into finite milestones by outcome, dependencies, readiness and release risk. Identify explicit split and merge candidates.",
+    questions: {
+      milestone_plan_supported: {
+        type: "noul",
+        instructions:
+          "Does the issue evidence support a concrete milestone create, split, merge or reassignment plan?",
+      },
+      milestone_category: {
+        type: "choice",
+        instructions: "Which milestone action best organizes the supplied backlog?",
+        criteria: backlogCategories,
+      },
+    },
+  },
+  graph: {
+    instructions:
+      "Build a source-backed issue dependency graph. Separate explicit dependencies, duplicate/supersession candidates and uncertain relationships.",
+    questions: {
+      dependency_graph_supported: {
+        type: "noul",
+        instructions:
+          "Does the issue body or comments establish a concrete blocked-by, blocks, duplicate-of or supersedes relationship?",
+      },
+      graph_category: {
+        type: "choice",
+        instructions: "Which dependency or graph relationship is most strongly supported?",
+        criteria: backlogCategories,
+      },
+    },
+  },
+  ranking: prioritizeLenses.ranking!,
+  impact: prioritizeLenses.impact!,
+  readiness: prioritizeLenses.readiness!,
+  dependencies: prioritizeLenses.dependencies!,
+};
+
 export const lensDefinitions: Record<ReviewMode, Partial<Record<ReviewLens, LensDefinition>>> = {
   code: codeLenses,
   bughunt: bughuntLenses,
+  optimize: optimizeLenses,
   "adversarial-review": adversarialReviewLenses,
   issue: issueLenses,
   document: documentLenses,
   prioritize: prioritizeLenses,
+  backlog: backlogLenses,
 };
 
 export const defaultLenses: Record<ReviewMode, ReviewLens[]> = {
   code: ["planner", "semantics", "resources", "tests"],
   bughunt: ["planner", "semantics", "resources", "tests"],
+  optimize: ["planner", "resources", "tests"],
   "adversarial-review": ["planner", "semantics", "resources", "tests"],
   issue: ["scope", "evidence", "acceptance", "dependencies"],
   document: ["accuracy", "consistency", "clarity", "operator_expectations"],
   prioritize: ["impact", "readiness", "dependencies", "ranking"],
+  backlog: ["impact", "readiness", "dependencies", "graph", "labels", "milestones", "ranking"],
 };

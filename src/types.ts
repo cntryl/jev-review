@@ -1,10 +1,12 @@
 export type ReviewMode =
   | "code"
   | "bughunt"
+  | "optimize"
   | "adversarial-review"
   | "issue"
   | "document"
-  | "prioritize";
+  | "prioritize"
+  | "backlog";
 
 export type ReviewLens =
   | "planner"
@@ -21,7 +23,10 @@ export type ReviewLens =
   | "operator_expectations"
   | "impact"
   | "readiness"
-  | "ranking";
+  | "ranking"
+  | "labels"
+  | "milestones"
+  | "graph";
 
 export interface NoulQuestion {
   type: "noul";

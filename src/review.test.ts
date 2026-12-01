@@ -3,7 +3,14 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "vite-plus/test";
-import { buildRequest, extractFindings, review } from "./review.js";
+import {
+  buildRequest,
+  candidateChunks,
+  candidateLabels,
+  extractFindings,
+  review,
+} from "./review.js";
+import { buildBacklogPlan, chunkBacklog } from "./backlog.js";
 import type { JevRequest, JevResponse } from "./types.js";
 
 const request: JevRequest = {
@@ -99,6 +106,36 @@ test("extractFindings ignores no-supported-bughunt choices", () => {
   );
 });
 
+test("deep modes suppress generic leads when their category says no supported result", () => {
+  const deepRequest: JevRequest = {
+    model: "jev-test",
+    state: { review_mode: "optimize" },
+    questions: {
+      hotspot: { type: "noul", instructions: "Is there a hotspot?" },
+      category: {
+        type: "choice",
+        instructions: "Which opportunity?",
+        criteria: {},
+      },
+    },
+  };
+  const response: JevResponse = {
+    model: "jev-test",
+    usage: { input_tokens: 1, output_tokens: 1 },
+    answers: {
+      hotspot: { type: "noul", noul: 0.74 },
+      category: {
+        type: "choice",
+        choice: "no_supported_optimization",
+        confidence: 0.8,
+        probabilities: { no_supported_optimization: 0.8 },
+      },
+    },
+  };
+
+  assert.deepEqual(extractFindings("resources", deepRequest, response, 0.3, "response.json"), []);
+});
+
 test("dry run writes requests without reading a key or making a request", async () => {
   const output = await mkdtemp(path.join(os.tmpdir(), "jev-review-"));
   const report = await review(
@@ -183,6 +220,50 @@ test("backlog ranking selects among supplied structured candidates", () => {
   });
 });
 
+test("candidateLabels and candidateChunks support massive backlogs", () => {
+  const issues = Array.from({ length: 10_000 }, (_, number) => ({
+    number: number + 1,
+    title: `Issue ${number + 1}`,
+  }));
+  const files = [
+    {
+      path: "issues.json",
+      content: JSON.stringify(issues),
+      truncated: false,
+      part: 1,
+      parts: 1,
+    },
+  ];
+
+  assert.equal(candidateLabels(files).length, 10_000);
+  const chunks = candidateChunks(files, 128);
+  assert.equal(chunks.length, 79);
+  assert.equal(chunks[0]?.length, 128);
+  assert.equal(chunks.at(-1)?.length, 16);
+});
+
+test("backlog plan partitions 10000 issues and emits P0-P3 assessments", () => {
+  const issues = Array.from({ length: 10_000 }, (_, index) => ({
+    number: index + 1,
+    title: index === 0 ? "Production outage" : `Issue ${index + 1}`,
+    body: "",
+    url: `https://github.com/test/repo/issues/${index + 1}`,
+    state: "open",
+    labels: [],
+    milestone: null,
+    assignees: [],
+    comments: [],
+    createdAt: "",
+    updatedAt: "",
+  }));
+
+  assert.equal(chunkBacklog(issues, 128).length, 79);
+  const plan = buildBacklogPlan("test/repo", issues);
+  assert.equal(plan.items.length, 10_000);
+  assert.equal(plan.items[0]?.priority, "P0");
+  assert.equal(plan.items[9999]?.priority, "P3");
+});
+
 test("bughunt requests include focus and require concrete probe hypotheses", () => {
   const bughunt = buildRequest(
     "bughunt",
@@ -206,6 +287,27 @@ test("bughunt requests include focus and require concrete probe hypotheses", () 
     bughunt.questions.authority_invariant?.instructions,
     "Does the supplied change contain a concrete case that can return the wrong observable result or status?",
   );
+});
+
+test("optimize requests require measurable hot-path evidence", () => {
+  const optimize = buildRequest(
+    "optimize",
+    "resources",
+    {
+      repository: "test/repo",
+      base: "main",
+      head: "HEAD",
+      diff: [],
+      files: [],
+      contracts: [],
+      focus: "backlog-apply",
+    },
+    "jev-latest",
+  );
+
+  assert.equal(optimize.state.focus, "backlog-apply");
+  assert.match(String(optimize.state.invariant_required), /hot path.*measurable.*probe/i);
+  assert.equal(optimize.questions.peak_resource_gap?.type, "noul");
 });
 
 test("adversarial review asks for an exact patch counterexample", () => {

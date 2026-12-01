@@ -42,13 +42,15 @@ export function buildRequest(
       invariant_required:
         mode === "bughunt"
           ? "Every positive lead must name a concrete triggering input/state, the violated invariant, and one deterministic executable probe. Do not report a generic risk."
-          : undefined,
+          : mode === "optimize"
+            ? "Every positive lead must name the exact hot path, current cost or allocation, a measurable optimization, and one deterministic benchmark or executable probe that preserves correctness."
+            : undefined,
       diff: context.diff,
       changed_files: context.files,
       contracts: context.contracts,
     },
     questions:
-      mode === "prioritize" && lens === "ranking"
+      (mode === "prioritize" || mode === "backlog") && lens === "ranking"
         ? {
             ...definition.questions,
             ...candidateQuestion(context.files),
@@ -100,12 +102,21 @@ export function candidateLabels(files: SourceFile[]): [string, string][] {
         continue;
       }
       candidates.set(`candidate_${id.replace(/[^a-zA-Z0-9_]/g, "_")}`, `${id}: ${title}`);
-      if (candidates.size === 32) {
-        return [...candidates];
-      }
     }
   }
   return [...candidates];
+}
+
+export function candidateChunks(files: SourceFile[], batchSize: number): [string, string][][] {
+  if (!(Number.isSafeInteger(batchSize) && batchSize > 0)) {
+    throw new RangeError("candidate batch size must be a positive safe integer");
+  }
+  const candidates = candidateLabels(files);
+  const chunks: [string, string][][] = [];
+  for (let offset = 0; offset < candidates.length; offset += batchSize) {
+    chunks.push(candidates.slice(offset, offset + batchSize));
+  }
+  return chunks;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -120,6 +131,16 @@ export function extractFindings(
   responseFile: string,
 ): Finding[] {
   const findings: Finding[] = [];
+  const mode = request.state.review_mode;
+  const gated = mode === "bughunt" || mode === "optimize" || mode === "adversarial-review";
+  const supported = !Object.values(result.answers).some(
+    (answer) =>
+      answer.type === "choice" &&
+      (answer.choice.startsWith("no_material_") || answer.choice.startsWith("no_supported_")),
+  );
+  if (gated && !supported) {
+    return findings;
+  }
   for (const [questionId, answer] of Object.entries(result.answers)) {
     if (answer.type === "noul") {
       if (answer.noul >= threshold) {
