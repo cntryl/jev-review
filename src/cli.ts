@@ -689,6 +689,7 @@ function backlogIssuesFromContext(context: ReviewContext) {
 
 async function main(): Promise<void> {
   const { repository, options } = parse(process.argv.slice(2));
+  if (options.estimate) process.env.GIT_NO_LAZY_FETCH = "1";
   options.worktree = (await gitWorktree(repository)) ?? repository;
   if (options.retryFailed) {
     const priorReceipt = path.resolve(options.retryFailed);
