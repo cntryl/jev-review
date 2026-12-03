@@ -1,7 +1,7 @@
 import { test } from "vite-plus/test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -159,5 +159,128 @@ test("saved patches collect source for octal-quoted UTF-8 paths", async () => {
   assert.deepEqual(
     context.files.map(({ path, content }) => [path, content]),
     [[file, "after\n"]],
+  );
+});
+
+test("pinned generated attributes and normalized globs filter patch and explicit source paths", async () => {
+  const repository = await mkdtemp(path.join(os.tmpdir(), "jev-review-filter-"));
+  const git = (...args: string[]) => execFileAsync("git", ["-C", repository, ...args]);
+  await git("init", "-q");
+  await mkdir(path.join(repository, "docs/nested"), { recursive: true });
+  const commit = (message: string) =>
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "-qm",
+      message,
+    );
+  await writeFile(
+    path.join(repository, ".gitattributes"),
+    "*.gen linguist-generated=true\nflagged.txt linguist-generated\n",
+  );
+  for (const file of ["version.gen", "flagged.txt", "docs/nested/version.json", "plain.txt"]) {
+    await writeFile(path.join(repository, file), "before\n");
+  }
+  await git("add", ".");
+  await commit("Base");
+  for (const file of ["version.gen", "flagged.txt", "docs/nested/version.json", "plain.txt"]) {
+    await writeFile(path.join(repository, file), "after\n");
+  }
+  await git("add", ".");
+  await commit("Head");
+  const patch = path.join(repository, "change.patch");
+  await writeFile(patch, (await git("diff", "HEAD^", "HEAD")).stdout);
+  await writeFile(path.join(repository, ".gitattributes"), "* -linguist-generated\n");
+
+  const args = {
+    repository,
+    base: "HEAD^",
+    head: "HEAD",
+    includeDiff: true,
+    files: ["./docs/../docs/nested/version.json", "./version.gen"],
+    contracts: [],
+    maxFileBytes: 4096,
+    maxDiffBytes: 4096,
+    maxFileChunks: 2,
+    exclude: ["./docs/**/*.json"],
+  };
+  for (const diffFile of [undefined, patch]) {
+    const context = await createReviewContext({ ...args, diffFile });
+    assert.deepEqual(
+      context.diff.map(({ path }) => path),
+      ["plain.txt"],
+    );
+    assert.deepEqual(
+      context.files.map(({ path }) => path),
+      ["plain.txt"],
+    );
+    for (const kind of ["diff", "source"]) {
+      const excluded = context.exclusions?.filter((item) => item.kind === kind);
+      assert.deepEqual(
+        excluded?.map(({ path, reason }) => [path, reason]),
+        [
+          ["docs/nested/version.json", "glob"],
+          ["flagged.txt", "linguist-generated"],
+          ["version.gen", "linguist-generated"],
+        ],
+      );
+    }
+  }
+
+  const overridden = await createReviewContext({ ...args, includeGenerated: true });
+  assert.deepEqual(
+    overridden.diff.map(({ path }) => path),
+    ["flagged.txt", "plain.txt", "version.gen"],
+  );
+  assert.deepEqual(
+    overridden.files.map(({ path }) => path),
+    ["flagged.txt", "plain.txt", "version.gen"],
+  );
+  const fromSubdir = await createReviewContext({
+    ...args,
+    repository: path.join(repository, "docs"),
+    files: ["./nested/version.json"],
+  });
+  assert.deepEqual(
+    fromSubdir.diff.map(({ path }) => path),
+    ["plain.txt"],
+  );
+  assert.deepEqual(
+    fromSubdir.files.map(({ path }) => path),
+    ["plain.txt"],
+  );
+});
+
+test("saved unified patches keep file boundaries even when a removed line looks like a header", async () => {
+  const repository = await mkdtemp(path.join(os.tmpdir(), "jev-review-unified-"));
+  const diffFile = path.join(repository, "change.patch");
+  const first = "--- one.txt\n+++ one.txt\n@@ -1 +1 @@\n--- this is a deleted line\n+one\n";
+  const second = "--- two.txt\n+++ two.txt\n@@ -1 +1 @@\n-two before\n+two\n";
+  await writeFile(path.join(repository, "one.txt"), "one\n");
+  await writeFile(path.join(repository, "two.txt"), "two\n");
+  await writeFile(diffFile, first + second);
+  const context = await createReviewContext({
+    repository,
+    diffFile,
+    base: "HEAD",
+    head: "WORKTREE",
+    includeDiff: true,
+    files: [],
+    contracts: [],
+    maxFileBytes: 4096,
+    maxDiffBytes: 4096,
+    maxFileChunks: 2,
+    exclude: ["one.txt"],
+  });
+  assert.deepEqual(
+    context.diff.map(({ path, content }) => [path, content]),
+    [["two.txt", second]],
+  );
+  assert.deepEqual(
+    context.files.map(({ path }) => path),
+    ["two.txt"],
   );
 });

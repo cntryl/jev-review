@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "vite-plus/test";
@@ -10,10 +10,18 @@ import {
   extractFindings,
   plannerEvidence,
   review,
+  retryReview,
 } from "./review.js";
 import { buildBacklogPlan, chunkBacklog } from "./backlog.js";
+import { parseCases } from "./adversarial.js";
 import { requestBytes } from "./requests.js";
-import type { JevRequest, JevResponse, ReviewContext, ReviewOptions } from "./types.js";
+import type {
+  ConcreteCase,
+  JevRequest,
+  JevResponse,
+  ReviewContext,
+  ReviewOptions,
+} from "./types.js";
 
 const context: ReviewContext = {
   repository: "test/repo",
@@ -528,4 +536,446 @@ test("adversarial review asks for an exact patch counterexample", () => {
   assert.equal(reviewRequest.state.focus, "column-join-plan");
   assert.match(String(reviewRequest.state.review_intent), /counterexample|frozen diff/i);
   assert.equal(reviewRequest.questions.counterexample?.type, "noul");
+});
+
+test("a 40 KiB contract selects relevant excerpts and bundles adversarial lenses", async () => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "jev-review-contract-"));
+  const contract = source(
+    "contract.md",
+    `# Archive\n${"Unrelated archive.\n".repeat(2200)}\n# Stable order\nPreserve ordering for sortItems.\n`,
+  );
+  const report = await review(
+    "adversarial-review",
+    {
+      ...context,
+      diff: [source("sort.ts", "@@ -1 +1 @@\n-sortItems(false)\n+sortItems(true)\n")],
+      focus: "sortItems stable order",
+      contracts: [contract],
+    },
+    ["semantics", "tests"],
+    { ...settings, outputDir, dryRun: true },
+  );
+  assert.equal(report.results.length, 1);
+  const payload = await readFile(report.results[0]!.requestFile, "utf8");
+  assert.match(payload, /Preserve ordering for sortItems/);
+  assert.ok(requestBytes(JSON.parse(payload)) <= 27_488);
+});
+
+test("repeated exploratory questions cannot produce adversarial leads", async () => {
+  const outputDir = await mkdtemp(path.join(os.tmpdir(), "jev-review-observations-"));
+  const report = await review(
+    "adversarial-review",
+    { ...context, diff: [source("sort.ts", "@@ -1 +1 @@\n-before\n+after\n")] },
+    ["semantics"],
+    { ...settings, outputDir },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => ({
+        ...answer(request),
+        answers: Object.fromEntries(
+          Object.keys(request.questions).map((id) => [
+            id,
+            { type: "noul", noul: id === "control" ? 0.1 : 0.9 },
+          ]),
+        ),
+      }),
+    },
+  );
+  assert.deepEqual(report.findings, []);
+});
+
+const testLocation = { path: "sort.ts", side: "new", startLine: 2, endLine: 2 } as const;
+
+function concreteCase(properties: Partial<ConcreteCase> = {}): ConcreteCase {
+  return {
+    id: "direct",
+    lens: "semantics",
+    claim: "Sort returns the wrong order",
+    input: [3, 2, 1],
+    codePath: "sortItems",
+    expected: [1, 2, 3],
+    observed: [3, 2, 1],
+    evidence: { actual: [3, 2, 1] },
+    location: testLocation,
+    ...properties,
+  };
+}
+
+test("direct and indirect case anchors gate leads, with strongest duplicates and a per-lens cap", async () => {
+  const diff = source(
+    "sort.ts",
+    "@@ -1,4 +1,4 @@\n // unchanged first line\n-before\n+after\n // unchanged third line\n-old\n+new\n",
+  );
+  const via = { path: "helper.ts", side: "new", startLine: 5, endLine: 5 } as const;
+  const changeAtFour = { ...testLocation, startLine: 4, endLine: 4 };
+  const candidates = parseCases(
+    JSON.stringify([
+      concreteCase(),
+      concreteCase({ id: "duplicate", location: changeAtFour }),
+      concreteCase({ id: "indirect", input: [4, 3], location: via, changeAnchor: testLocation }),
+      concreteCase({ id: "weak-link", input: [10, 20], location: via, changeAnchor: testLocation }),
+      concreteCase({ id: "bad-control", input: [1, 2] }),
+      concreteCase({ id: "out-of-diff", location: via }),
+      concreteCase({
+        id: "wrong-side-range",
+        location: { ...testLocation, side: "old", startLine: 1, endLine: 2 },
+      }),
+      concreteCase({
+        id: "unchanged-call",
+        location: via,
+        changeAnchor: { ...testLocation, startLine: 3, endLine: 3 },
+      }),
+      concreteCase({ id: "same-output", observed: [1, 2, 3] }),
+    ]),
+  );
+  const report = await review(
+    "adversarial-review",
+    { ...context, diff: [diff] },
+    ["semantics", "tests"],
+    { ...settings, cases: candidates, maxLeadsPerLens: 2 },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        const response = answer(request);
+        const candidate = request.state.candidate as ConcreteCase | undefined;
+        if (!candidate) return response;
+        assert.equal(request.state.review_lens, candidate.lens);
+        assert.ok(
+          (request.state.diff as { content: string }[]).some(({ content }) =>
+            content.includes("+after"),
+          ),
+        );
+        response.answers.control = {
+          type: "noul",
+          noul: candidate.id === "bad-control" ? 0.31 : 0.3,
+        };
+        response.answers.support = {
+          type: "noul",
+          noul: candidate.id === "duplicate" ? 0.96 : 0.95,
+        };
+        if (request.questions.causal_link)
+          response.answers.causal_link = {
+            type: "noul",
+            noul: candidate.id === "weak-link" ? 0.69 : 0.89,
+          };
+        return response;
+      },
+    },
+  );
+  assert.equal(report.requestSummary.sent, 6);
+  assert.deepEqual(
+    report.contextObservations.map(({ id }) => id),
+    ["out-of-diff", "wrong-side-range", "unchanged-call", "same-output"],
+  );
+  assert.deepEqual(
+    report.findings.map(({ caseIds }) => caseIds),
+    [["direct", "duplicate"], ["indirect"]],
+  );
+  assert.deepEqual(report.findings[0]?.locations, [testLocation, changeAtFour]);
+  assert.equal(report.findings[0]?.probability, 0.96);
+  assert.deepEqual(report.findings[1]?.locations, [via, testLocation]);
+  assert.equal(report.findings[1]?.causalProbability, 0.89);
+
+  const capped = await review(
+    "adversarial-review",
+    { ...context, diff: [diff] },
+    ["semantics"],
+    { ...settings, cases: candidates.slice(0, 3), maxLeadsPerLens: 1 },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        const response = answer(request);
+        if (request.questions.support) response.answers.support = { type: "noul", noul: 0.9 };
+        if (request.questions.causal_link)
+          response.answers.causal_link = { type: "noul", noul: 0.8 };
+        return response;
+      },
+    },
+  );
+  assert.deepEqual(capped.leadCounts, { semantics: { promoted: 1, capped: 1 } });
+  assert.equal(capped.findings.length, 1);
+});
+
+test("one question cluster keeps the strongest score and the examined changed lines across slices", async () => {
+  const patch = (file: string, line: number) =>
+    source(file, `@@ -${line} +${line} @@\n-${"b".repeat(1600)}\n+${"a".repeat(1600)}\n`);
+  const report = await review(
+    "adversarial-review",
+    { ...context, diff: [patch("a.ts", 3), patch("b.ts", 7)] },
+    ["semantics"],
+    { ...settings, maxContextBytes: 7000 },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        const response = answer(request);
+        const file = (request.state.diff as { path: string }[])[0]?.path;
+        response.answers.wrong_observable = { type: "noul", noul: file === "a.ts" ? 0.81 : 0.92 };
+        return response;
+      },
+    },
+  );
+  assert.equal(report.requestSummary.sent, 2);
+  const clustered = report.observations.filter(
+    ({ questionId }) => questionId === "wrong_observable",
+  );
+  assert.equal(clustered.length, 1);
+  assert.equal(clustered[0]?.probability, 0.92);
+  assert.deepEqual(
+    clustered[0]?.locations.filter(({ side }) => side === "new"),
+    [
+      { path: "a.ts", side: "new", startLine: 3, endLine: 3 },
+      { path: "b.ts", side: "new", startLine: 7, endLine: 7 },
+    ],
+  );
+  assert.equal(report.findings.length, 0);
+});
+
+test("explicit contract sections match exact headings outside fenced code", async () => {
+  const scope = {
+    ...context,
+    files: [source("sort.ts", "export function stableSort() {}")],
+    contracts: [
+      source(
+        "contract.md",
+        "# Other\nSeparate requirements\n\n```md\n# Wanted\nIn a fence\n```\n\n## Wanted\nOnly this rule.\n\n## Wanted more\nOther rule.\n",
+      ),
+    ],
+  };
+  const result = await review("code", scope, ["tests"], {
+    ...settings,
+    contractSections: ["Wanted"],
+    dryRun: true,
+  });
+  const request = JSON.parse(await readFile(result.results[0]!.requestFile, "utf8"));
+  assert.deepEqual(
+    request.state.contracts.map(({ content }: { content: string }) => content),
+    ["## Wanted\nOnly this rule.\n\n"],
+  );
+  assert.deepEqual(result.results[0]?.selection?.selected, [
+    { path: "contract.md", heading: "Wanted", startLine: 9, endLine: 11 },
+  ]);
+  await assert.rejects(
+    review("code", scope, ["tests"], {
+      ...settings,
+      contractSections: ["Other"],
+      maxContextBytes: 500,
+      dryRun: true,
+    }),
+    /500-byte.*contract.md: \d+ bytes/,
+  );
+});
+
+test("concurrent token rejection reserves every child against a 50-call dispatch allowance", async () => {
+  const patch = (index: number) =>
+    source(
+      `file-${index}.ts`,
+      `@@ -1,2 +1,2 @@\n-${"a".repeat(625)}\n-${"b".repeat(625)}\n+${"c".repeat(625)}\n+${"d".repeat(625)}\n`,
+    );
+  let calls = 0;
+  let active = 0;
+  let peak = 0;
+  const report = await review(
+    "code",
+    { ...context, diff: Array.from({ length: 30 }, (_, index) => patch(index)) },
+    ["tests"],
+    { ...settings, maxRequests: 50, batchSize: 8, maxContextBytes: 5400 },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        calls += 1;
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active -= 1;
+        const part = (request.state.diff as { content: string; path: string }[])[0]!;
+        if (
+          (part.content.includes("@@") && part.content.includes("d".repeat(625))) ||
+          part.path === "file-0.ts"
+        )
+          throw new Error("TypeSafe returned HTTP 400: max_tokens_exceeded");
+        return answer(request);
+      },
+    },
+  );
+  assert.ok(peak > 1);
+  assert.equal(calls, 50);
+  assert.equal(report.requestSummary.sent, calls);
+  assert.ok(report.requestSummary.failures.token_limit! >= 30);
+  assert.equal(report.coverage.complete, false);
+  assert.equal(report.coverage.hunks?.length, 30);
+  assert.ok(report.coverage.uncoveredHunks?.some(({ path }) => path === "file-0.ts"));
+  assert.ok(report.coverage.uncoveredHunks!.length < 30, "fully recovered hunks count as covered");
+});
+
+test("replay validates all payloads and resends only failures with their original settings", async () => {
+  const initial = await review(
+    "code",
+    context,
+    ["planner", "semantics", "tests"],
+    settings,
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        if (request.state.review_lens !== "tests") throw new Error("TypeSafe returned HTTP 503");
+        return answer(request);
+      },
+    },
+  );
+  const failed = initial.results.filter(({ error }) => error);
+  const successful = initial.results.find(({ status }) => status === "succeeded")!;
+  const payload = await readFile(failed[0]!.requestFile, "utf8");
+  const send: JevRequest[] = [];
+  const dependencies = {
+    resolveApiKey: async () => "test-key",
+    askJev: async (request: JevRequest) => {
+      send.push(request);
+      return {
+        ...answer(request),
+        answers: Object.fromEntries(
+          Object.keys(request.questions).map((id) => [id, { type: "noul", noul: 0.8 }]),
+        ),
+      } as JevResponse;
+    },
+  };
+  await writeFile(failed[0]!.requestFile, payload.replace(settings.model, "different-jev"));
+  await assert.rejects(
+    retryReview(initial.reportFile!, initial, settings, undefined, dependencies),
+    /receipt hash/,
+  );
+  assert.equal(send.length, 0);
+  await writeFile(failed[0]!.requestFile, payload);
+
+  const replayed = await retryReview(
+    initial.reportFile!,
+    initial,
+    { ...settings, model: "ignored", threshold: 1 },
+    undefined,
+    dependencies,
+  );
+  assert.equal(replayed.priorReceipt, initial.reportFile);
+  assert.equal(replayed.requestSummary.sent, 2);
+  assert.deepEqual(send[0], JSON.parse(payload));
+  assert.ok(send.every(({ model }) => model === settings.model));
+  assert.ok(replayed.results.some(({ responseFile }) => responseFile === successful.responseFile));
+  assert.equal(replayed.coverage.complete, true);
+  assert.equal(replayed.threshold, settings.threshold);
+  assert.ok(replayed.findings.length > 0);
+
+  const legacy = { ...initial, coverage: undefined } as unknown as typeof initial;
+  const restored = await retryReview(
+    initial.reportFile!,
+    legacy,
+    { ...settings, maxRequests: 1 },
+    undefined,
+    dependencies,
+  );
+  assert.equal(restored.requestSummary.sent, 1);
+  assert.equal(restored.requestSummary.skipped, 1);
+  assert.equal(restored.coverage.hunks, null);
+  assert.equal(restored.coverage.complete, false);
+  const final = await retryReview(
+    restored.reportFile!,
+    restored,
+    settings,
+    undefined,
+    dependencies,
+  );
+  assert.equal(final.requestSummary.sent, 1);
+  assert.equal(final.coverage.complete, true);
+});
+
+test("diff retention cuts leave coverage unknown even after successful calls", async () => {
+  const diff = {
+    ...source("sort.ts", "@@ -1 +1 @@\n-before\n+partial"),
+    truncated: true,
+    parts: 2,
+  };
+  const report = await review(
+    "code",
+    {
+      ...context,
+      diff: [diff],
+      truncations: [{ kind: "diff", path: "sort.ts", retainedParts: 1, byteLimit: 26 }],
+    },
+    ["tests"],
+    settings,
+    undefined,
+    { resolveApiKey: async () => "test-key", askJev: async (request) => answer(request) },
+  );
+  assert.equal(report.requestSummary.succeeded, 1);
+  assert.equal(report.coverage.complete, false);
+  assert.deepEqual(report.coverage.unknownDiffFiles, ["sort.ts"]);
+  assert.deepEqual(
+    report.coverage.uncoveredHunks?.map(({ id }) => id),
+    [1],
+  );
+  assert.deepEqual(
+    report.coverage.hunks?.[0]?.changed.map(({ side }) => side),
+    ["old"],
+  );
+});
+
+test("token-rejected replay saves the parent until both child dispatches fit", async () => {
+  const scope = {
+    ...context,
+    files: ["a.ts", "b.ts"].map((file) => source(file, "small chunk\n".repeat(400))),
+  };
+  let sent = 0;
+  const provider = {
+    resolveApiKey: async () => "test-key",
+    askJev: async (request: JevRequest) => {
+      sent += 1;
+      if ((request.state.changed_files as unknown[]).length === 2)
+        throw new Error("TypeSafe returned HTTP 400: max_tokens_exceeded");
+      return answer(request);
+    },
+  };
+  const initial = await review(
+    "code",
+    scope,
+    ["tests"],
+    { ...settings, maxRequests: 1 },
+    undefined,
+    provider,
+  );
+  assert.equal(sent, 1);
+  assert.equal(initial.coverage.complete, false);
+  assert.equal(initial.results[0]?.retried, undefined);
+
+  sent = 0;
+  const capped = await retryReview(
+    initial.reportFile!,
+    initial,
+    { ...settings, maxRequests: 1 },
+    undefined,
+    provider,
+  );
+  assert.equal(sent, 1);
+  assert.equal(capped.coverage.complete, false);
+  assert.equal(capped.results[0]?.retried, undefined);
+  assert.deepEqual(
+    JSON.parse(await readFile(capped.results[0]!.requestFile, "utf8")),
+    JSON.parse(await readFile(initial.results[0]!.requestFile, "utf8")),
+  );
+
+  sent = 0;
+  const complete = await retryReview(
+    capped.reportFile!,
+    capped,
+    { ...settings, maxRequests: 2 },
+    undefined,
+    provider,
+  );
+  assert.equal(sent, 2);
+  assert.equal(complete.coverage.complete, true);
+  assert.equal(complete.results.find(({ error }) => error)?.retried, true);
+  assert.deepEqual(
+    complete.results.filter(({ status }) => status === "succeeded").map(({ files }) => files),
+    [["a.ts"], ["b.ts"]],
+  );
 });

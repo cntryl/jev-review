@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -55,4 +55,145 @@ test("adversarial review rejects an empty patch even with source evidence", asyn
     ),
     { code: 1, stderr: /adversarial-review requires a non-empty frozen diff/ },
   );
+});
+
+test("saved backlog estimation avoids GitHub and writes a private report outside the repo", async () => {
+  await writeFile(path.join(scratch, "issues.json"), JSON.stringify([{ number: 1, title: "One" }]));
+  const { stdout } = await cli(
+    "backlog",
+    "--estimate",
+    "--max-requests",
+    "1",
+    "--file",
+    "issues.json",
+    "--github-repo",
+    "fixture/missing",
+  );
+  assert.match(stdout, /planned.*1 scheduled/i);
+  assert.match(stdout, /Report: \//);
+});
+
+async function fixtureRepo() {
+  const repo = await mkdtemp(path.join(scratch, "project-"));
+  const git = (...args: string[]) => execFileAsync("git", ["-C", repo, ...args]);
+  await git("init", "-q");
+  const commit = (message: string) =>
+    git(
+      "-c",
+      "user.name=Fixture",
+      "-c",
+      "user.email=fixture@example.test",
+      "commit",
+      "-qm",
+      message,
+    );
+  await writeFile(path.join(repo, "example.ts"), "export const total = 1;\n");
+  await git("add", "example.ts");
+  await commit("Initial");
+  await writeFile(path.join(repo, "example.ts"), "export const total = 2;\n");
+  await git("add", "example.ts");
+  await commit("Change");
+  return { repo, git };
+}
+
+function reportPath(stdout: string): string {
+  const file = /^Report: (.+)$/m.exec(stdout)?.[1];
+  assert.ok(file && path.isAbsolute(file));
+  return file;
+}
+
+test("bundled dry-run receipts survive return and deletion without touching a clean worktree", async () => {
+  const { repo, git } = await fixtureRepo();
+  const before = (await git("status", "--porcelain")).stdout;
+  assert.equal(before, "");
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [path.join(bundle, "cli.mjs"), "code", ".", "--base", "HEAD^", "--head", "HEAD", "--dry-run"],
+    { cwd: repo, env: { ...process.env, TMPDIR: repo } },
+  );
+  const file = reportPath(stdout);
+  const receiptDir = path.dirname(file);
+  const relative = path.relative(await realpath(repo), await realpath(receiptDir));
+  assert.ok(relative.startsWith("../"));
+  assert.equal((await stat(receiptDir)).mode & 0o777, 0o700);
+  const report = JSON.parse(await readFile(file, "utf8"));
+  for (const request of report.results) await access(request.requestFile);
+  await rm(receiptDir, { recursive: true });
+  await assert.rejects(access(receiptDir), { code: "ENOENT" });
+  assert.equal((await git("status", "--porcelain")).stdout, before);
+});
+
+test("the bundled CLI distinguishes four completion states and an all-excluded run", async () => {
+  const { repo } = await fixtureRepo();
+  const stub = path.join(scratch, "provider.mjs");
+  await writeFile(
+    stub,
+    `
+globalThis.fetch = async (url, options) => {
+  if (process.env.FIXTURE_SCORE === "blocked") throw Error("unexpected network call");
+  const request = JSON.parse(options.body);
+  return Response.json({
+    model: request.model, usage: { input_tokens: 42, output_tokens: 4 },
+    answers: Object.fromEntries(Object.entries(request.questions).map(([key, question]) => [
+      key, question.type === "choice"
+        ? { type: "choice", choice: Object.keys(question.criteria)[0], probabilities: {}, confidence: 0.2 }
+        : { type: "noul", noul: Number(process.env.FIXTURE_SCORE) },
+    ])),
+  });
+};
+`,
+  );
+  async function run(score: string, ...args: string[]) {
+    try {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          "--import",
+          stub,
+          path.join(bundle, "cli.mjs"),
+          "code",
+          ".",
+          "--base",
+          "HEAD^",
+          "--head",
+          "HEAD",
+          "--lens",
+          "semantics,tests",
+          ...args,
+        ],
+        {
+          cwd: repo,
+          env: { ...process.env, TYPESAFE_API_KEY: "fixture-key", FIXTURE_SCORE: score },
+        },
+      );
+      return { stdout, code: 0 };
+    } catch (error) {
+      const failure = error as { stdout: string; code: number };
+      return { stdout: failure.stdout, code: failure.code };
+    }
+  }
+  for (const [score, cap, code] of [
+    ["0.1", "2", 0],
+    ["0.9", "2", 2],
+    ["0.1", "0", 1],
+    ["0.9", "1", 3],
+  ] as const) {
+    const result = await run(score, "--max-requests", cap);
+    assert.equal(result.code, code, result.stdout);
+    const file = reportPath(result.stdout);
+    const report = JSON.parse(await readFile(file, "utf8"));
+    assert.equal(report.requestSummary.sent, Number(cap));
+    assert.equal(report.coverage.complete, Number(cap) === 2);
+    assert.equal(report.coverage.uncoveredHunks.length, Number(cap) === 2 ? 0 : 1);
+    await rm(path.dirname(file), { recursive: true });
+  }
+  const filtered = await run("blocked", "--exclude", "**/*.ts");
+  assert.equal(filtered.code, 0);
+  assert.match(filtered.stdout, /Excluded diff example\.ts/);
+  const file = reportPath(filtered.stdout);
+  const report = JSON.parse(await readFile(file, "utf8"));
+  assert.deepEqual(report.results, []);
+  assert.equal(report.requestSummary.sent, 0);
+  assert.equal(report.coverage.complete, true);
+  await rm(path.dirname(file), { recursive: true });
 });

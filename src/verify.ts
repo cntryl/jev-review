@@ -7,7 +7,14 @@ import {
   supportQuestion,
 } from "./controls.js";
 import { JevReviewError } from "./error.js";
-import { createRequestRun, packRequests, requestBudget, requestDependencies } from "./requests.js";
+import { requestSummary } from "./report.js";
+import {
+  createRequestRun,
+  loadSavedRequest,
+  packRequests,
+  requestBudget,
+  requestDependencies,
+} from "./requests.js";
 import type { JevRequest, RequestReceipt, ReviewOptions } from "./types.js";
 
 interface Candidate {
@@ -31,6 +38,7 @@ interface VerificationRequest extends RequestReceipt {
   candidates: string[];
   control: number | null;
   controlSeverity: number | null;
+  retried?: boolean;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -91,6 +99,152 @@ function buildVerificationRequest(
   return { model, state, questions };
 }
 
+function verificationCases(request: JevRequest): [string, Candidate][] {
+  const entries = Object.entries(request.state).filter(([key]) => /^candidate_\d+$/.test(key));
+  const candidates = parseCandidates(JSON.stringify(entries.map(([, candidate]) => candidate)));
+  return entries.map(([key], index) => [key, candidates[index]!]);
+}
+
+function splitVerification(request: JevRequest, cases: [string, Candidate][]): JevRequest[] {
+  if (cases.length < 2) return [];
+  const half = Math.ceil(cases.length / 2);
+  return [cases.slice(0, half), cases.slice(half)].map((group) => {
+    const keys = new Set(group.flatMap(([key]) => [key, `${key}_severity`]));
+    return {
+      ...request,
+      state: Object.fromEntries(
+        Object.entries(request.state).filter(
+          ([key]) => !key.startsWith("candidate_") || keys.has(key),
+        ),
+      ),
+      questions: Object.fromEntries(
+        Object.entries(request.questions).filter(
+          ([key]) => !key.startsWith("candidate_") || keys.has(key),
+        ),
+      ),
+    };
+  });
+}
+
+type RequestRun = Awaited<ReturnType<typeof createRequestRun>>;
+
+async function dispatchVerification(
+  run: RequestRun,
+  jobs: { request: JevRequest; original?: VerificationRequest }[],
+  severity: boolean,
+  options: ReviewOptions,
+) {
+  const ranked: CandidateResult[] = [];
+  const results: { result: VerificationRequest; original?: VerificationRequest }[] = [];
+  let pending = jobs;
+  let slice = 0;
+  while (pending.length) {
+    const receipts = await run.execute(
+      pending.map(({ request }) => ({ name: `verify-${++slice}`, request })),
+    );
+    const retries: typeof jobs = [];
+    for (const [index, receipt] of receipts.entries()) {
+      const { request, original } = pending[index]!;
+      const cases = verificationCases(request);
+      const answers = receipt.response?.answers;
+      const control = readNoul(answers?.control);
+      const controlSeverity = readSeverity(answers?.control_severity);
+      const result: VerificationRequest = {
+        ...receipt,
+        candidates: cases.map(([, { id }]) => id),
+        control,
+        controlSeverity,
+      };
+      results.push({ result, original });
+      if (receipt.failureCause === "token_limit" && run.remaining - retries.length >= 2) {
+        const children = splitVerification(request, cases);
+        if (children.length) {
+          result.retried = true;
+          retries.push(...children.map((request) => ({ request })));
+        }
+      }
+      if (receipt.status !== "succeeded") continue;
+      if (control === null || (severity && controlSeverity === null)) {
+        result.error = "TypeSafe omitted a valid control answer";
+      } else {
+        for (const [key, candidate] of cases) {
+          const probability = readNoul(answers?.[key]);
+          const score = readSeverity(answers?.[`${key}_severity`]);
+          if (probability === null || (severity && score === null)) {
+            result.error = `TypeSafe omitted a valid answer for candidate '${candidate.id}'`;
+            continue;
+          }
+          ranked.push({
+            ...candidate,
+            probability,
+            control,
+            delta: probability - control,
+            severity: score,
+            controlSeverity,
+            lead: probability >= options.threshold && probability > control && control <= 0.3,
+            responseFile: receipt.responseFile!,
+          });
+        }
+      }
+      if (result.error) {
+        result.status = "failed";
+        result.failureCause = "invalid_response";
+      }
+    }
+    pending = retries;
+  }
+  return { results, ranked };
+}
+
+async function verificationReport(
+  run: RequestRun,
+  options: ReviewOptions,
+  severity: boolean,
+  requests: VerificationRequest[],
+  attempted: VerificationRequest[],
+  planned: number,
+  ranked: CandidateResult[],
+  priorReceipt?: string,
+) {
+  ranked.sort(
+    (left, right) =>
+      right.delta - left.delta ||
+      right.probability - left.probability ||
+      left.id.localeCompare(right.id),
+  );
+  const uncoveredCases = [
+    ...new Set(
+      requests
+        .filter(({ retried, status, error }) => !retried && (error || status === "planned"))
+        .flatMap(({ candidates }) => candidates),
+    ),
+  ];
+  const report = {
+    mode: "verify",
+    severity,
+    threshold: options.threshold,
+    dryRun: options.dryRun || Boolean(options.estimate),
+    estimate: options.estimate,
+    requests,
+    ranked,
+    priorReceipt,
+    requestSummary: requestSummary(
+      attempted.map((result, slice) => ({
+        ...result,
+        lens: "evidence",
+        slice,
+        files: [],
+        scores: [],
+        findings: [],
+      })),
+      options.maxRequests,
+      planned,
+    ),
+    coverage: { version: 1, complete: uncoveredCases.length === 0, uncoveredCases },
+  };
+  return { ...report, reportFile: await run.writeReport("verify", report) };
+}
+
 export async function verify(
   candidatesFile: string,
   severity: boolean,
@@ -107,56 +261,83 @@ export async function verify(
     ({ id }) => `candidate '${id}'`,
   );
   const run = await createRequestRun(options, apiKeyFile, dependencies);
-  const receipts = await run.execute(
-    batches.map((batch, index) => ({ name: `verify-${index + 1}`, request: build(batch) })),
+  const { results, ranked } = await dispatchVerification(
+    run,
+    batches.map((items) => ({ request: build(items) })),
+    severity,
+    options,
   );
-  const ranked: CandidateResult[] = [];
-  const requests: VerificationRequest[] = [];
-  for (const [index, receipt] of receipts.entries()) {
-    const batch = batches[index]!;
-    const answers = receipt.response?.answers;
-    const control = readNoul(answers?.control);
-    const controlSeverity = readSeverity(answers?.control_severity);
-    const result = { ...receipt, candidates: batch.map(({ id }) => id), control, controlSeverity };
-    requests.push(result);
-    if (options.dryRun || receipt.error) continue;
-    if (control === null || (severity && controlSeverity === null)) {
-      result.error = "TypeSafe omitted a valid control answer";
-      continue;
-    }
-    for (const [offset, candidate] of batch.entries()) {
-      const key = `candidate_${offset + 1}`;
-      const probability = readNoul(answers?.[key]);
-      const score = readSeverity(answers?.[`${key}_severity`]);
-      if (probability === null || (severity && score === null)) {
-        result.error = `TypeSafe omitted a valid answer for candidate '${candidate.id}'`;
-        continue;
-      }
-      ranked.push({
-        ...candidate,
-        probability,
-        control,
-        delta: probability - control,
-        severity: score,
-        controlSeverity,
-        lead: probability >= options.threshold && probability > control && control <= 0.3,
-        responseFile: receipt.responseFile!,
-      });
-    }
-  }
-  ranked.sort(
-    (left, right) =>
-      right.delta - left.delta ||
-      right.probability - left.probability ||
-      left.id.localeCompare(right.id),
+  const requests = results.map(({ result }) => result);
+  return verificationReport(run, options, severity, requests, requests, batches.length, ranked);
+}
+
+export async function retryVerification(
+  priorReceipt: string,
+  previous: Record<string, unknown>,
+  options: ReviewOptions,
+  apiKeyFile?: string,
+  dependencies = requestDependencies,
+) {
+  if (
+    previous.dryRun ||
+    typeof previous.threshold !== "number" ||
+    previous.threshold < 0 ||
+    previous.threshold > 1 ||
+    !Array.isArray(previous.requests) ||
+    !Array.isArray(previous.ranked) ||
+    !previous.requests.every(
+      (row) =>
+        isRecord(row) &&
+        typeof row.requestFile === "string" &&
+        Array.isArray(row.candidates) &&
+        (row.error === null || typeof row.error === "string"),
+    )
+  )
+    throw new JevReviewError("invalid verification receipt for --retry-failed");
+  const requests = previous.requests as VerificationRequest[];
+  const failed = requests.filter(
+    ({ error, retried, status }) => error && !retried && status !== "skipped",
   );
-  const report = {
-    mode: "verify",
-    threshold: options.threshold,
-    dryRun: options.dryRun,
-    requests,
-    ranked,
-  };
-  const reportFile = await run.writeReport("verify", report);
-  return { ...report, reportFile };
+  const jobs = await Promise.all(
+    failed.map(async (original) => {
+      const request = await loadSavedRequest(priorReceipt, original.requestFile);
+      const cases = verificationCases(request);
+      if (
+        JSON.stringify(cases.map(([, { id }]) => id)) !== JSON.stringify(original.candidates) ||
+        request.questions.control?.type !== "noul" ||
+        !cases.every(([key]) => request.questions[key]?.type === "noul")
+      )
+        throw new JevReviewError(
+          `saved request '${original.requestFile}' does not match its verification receipt`,
+        );
+      return { request, original };
+    }),
+  );
+  const carriedRanked = previous.ranked as CandidateResult[];
+  const severity =
+    typeof previous.severity === "boolean"
+      ? previous.severity
+      : jobs.some(({ request }) => Boolean(request.questions.control_severity)) ||
+        carriedRanked.some(({ severity }) => severity !== null);
+  const run = await createRequestRun(options, apiKeyFile, dependencies);
+  const settings = { ...options, threshold: previous.threshold };
+  const { results, ranked } = await dispatchVerification(run, jobs, severity, settings);
+  const replaced = new Set(
+    results.flatMap(({ original, result }) =>
+      original && result.status !== "skipped" ? [original] : [],
+    ),
+  );
+  const carried = requests.filter((request) => !replaced.has(request));
+  const rescored = new Set([...replaced].flatMap(({ candidates }) => candidates));
+  const attempted = results.map(({ result }) => result);
+  return verificationReport(
+    run,
+    settings,
+    severity,
+    [...carried, ...attempted.filter(({ status }) => status !== "skipped")],
+    attempted,
+    jobs.length,
+    [...carriedRanked.filter(({ id }) => !rescored.has(id)), ...ranked],
+    priorReceipt,
+  );
 }

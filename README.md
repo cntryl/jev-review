@@ -141,18 +141,58 @@ jev-review optimize /path/to/repo \
 an exact cost or retained resource, a bounded workload, a source-preserving
 improvement, and a deterministic benchmark or probe.
 
-Challenge a frozen implementation:
+Challenge a frozen implementation with a contract and concrete cases:
 
 ```sh
 jev-review adversarial-review /path/to/repo \
   --base origin/main \
   --head HEAD \
-  --focus column-join-plan \
-  --contract docs/columnar-table-contract.md
+  --focus 'Batch totals include every item' \
+  --contract docs/batch-contract.md \
+  --exclude 'docs/**/*.json' \
+  --candidates /tmp/batch-cases.json \
+  --max-requests 50
 ```
 
-`adversarial-review` requires a non-empty frozen patch. Its leads should
-identify counterexamples or test mutations with expected and actual observations.
+Each case supplies a probe input, its expected and observed results, and a
+location in the frozen patch. The following case cites added lines 42–43.
+
+```json
+[
+  {
+    "id": "batch-misses-tail",
+    "lens": "semantics",
+    "claim": "The batch total drops the final item.",
+    "input": [2, 4, 8],
+    "codePath": "batchTotal → accumulate",
+    "expected": 14,
+    "observed": 6,
+    "evidence": {
+      "probe": "node probes/batch-tail.mjs",
+      "stdout": "expected 14, observed 6"
+    },
+    "location": {
+      "path": "src/batch.ts",
+      "side": "new",
+      "startLine": 42,
+      "endLine": 43
+    }
+  }
+]
+```
+
+Use `"side": "old"` for removed lines. If the effect is in unchanged code,
+set `location` to that code and supply a `changeAnchor` with the same shape
+for the changed call site. Include the causal path in `evidence` so Jev can
+score it independently. The receipt includes ranked cases that pass the
+evidence threshold and a known-false control at or below `0.30`. Equivalent
+cases are grouped and the strongest result carries their locations.
+`--max-leads-per-lens` defaults to five.
+
+Exploratory questions for selected lenses share each patch slice. The report
+groups them by lens and question ID with their strongest score and examined
+locations. Cases without a valid changed anchor appear under context
+observations. Runs without scorable cases still return exploratory scores.
 
 Review an issue body or saved GitHub evidence:
 
@@ -184,14 +224,14 @@ Triage a live GitHub backlog and write a dry-run plan:
 
 ```sh
 jev-review backlog . --github-repo owner/repo --limit 10000 --dry-run \
-  --plan target/jev-review/backlog-plan.json
+  --plan /tmp/jev-backlog-plan.json
 ```
 
 Apply an explicitly approved plan:
 
 ```sh
 jev-review backlog . --github-repo owner/repo \
-  --apply target/jev-review/approved-backlog-plan.json
+  --apply /tmp/jev-approved-backlog-plan.json
 ```
 
 GitHub apply is currently a manual integration boundary: live mutation
@@ -209,44 +249,88 @@ When a saved patch is supplied with a commit as `--head`, inferred changed
 files are read from that commit. Supplemental `--file` inputs outside the
 patch use the working tree.
 
-Generate and inspect requests without network access:
+Use repeatable `--exclude <glob>` to filter normalized paths in the diff
+and source evidence, including explicit `--file` inputs. Generated paths
+marked `linguist-generated` in the corresponding Git tree or worktree are
+excluded by default. `--include-generated` restores those paths subject to
+explicit globs. Each exclusion is recorded in the report. If filtering
+removes all review evidence, the run records zero requests.
+
+Inspect a plan before sending requests:
 
 ```sh
+jev-review code . --base origin/main --head HEAD --estimate --max-requests 50
+jev-review backlog . --file /tmp/saved-issues.json --estimate
 jev-review document . --file README.md --dry-run
 ```
+
+`--estimate` uses local inputs. It prints planned and scheduled requests,
+estimated input tokens, and the five largest slices. For a GitHub backlog,
+provide saved issue data with `--file`. `--dry-run` saves the exact planned
+requests and skips TypeSafe calls. A backlog dry run can fetch GitHub issues
+when `--github-repo` is supplied.
 
 `review --mode <mode>` is retained as a command alias.
 
 ## Receipts and exits
 
-Requests, responses, and reports are written under `target/jev-review/`.
-Receipt names include the source snapshot hash, so changed worktrees do not
-overwrite earlier evidence. Keep this directory ignored in reviewed
-repositories.
+The CLI prints an absolute report path. The default is a unique private run
+directory under the OS temp root, with a home cache fallback if that root
+is inside the worktree. Use `--output` for a chosen receipt directory and
+`--plan` for a chosen backlog plan path.
 
-- Exit `0`: no Jev lead reached the threshold.
-- Exit `2`: at least one lead reached the threshold and needs verification.
-- Exit `1`: invocation, incomplete evidence, filesystem, timeout, or TypeSafe failure.
+| Exit | Meaning                                          |
+| ---- | ------------------------------------------------ |
+| `0`  | Complete with zero leads, or successful planning |
+| `1`  | Incomplete with zero leads, or invocation failed |
+| `2`  | Complete with leads                              |
+| `3`  | Incomplete with leads                            |
+
+The versioned `requestSummary` and `coverage` fields record dispatches,
+successes, failures by cause, budget skips, and uncovered files and hunks.
+A split hunk needs a successful result for every required fragment.
+Truncated diff paths have unknown coverage. Provider token usage appears
+when TypeSafe reports it. Shared calls contribute once to the total and
+appear under each applicable lens and file.
+
+Replay failures using the original saved request payloads and thresholds:
+
+```sh
+jev-review --retry-failed /path/to/previous-report.json --max-requests 10
+```
+
+The merged report links to its previous receipt, carries forward successes,
+and gives counts for the new dispatches. Keep the previous report and its
+request artifacts until recovery is complete. Older receipts without hunk
+metadata report coverage by file. Requests skipped by the original budget
+remain uncovered. Take a new review slice for that evidence.
 
 The default lead threshold is `0.70` for `bughunt`, `optimize`,
-`adversarial-review`, and `verify`, and `0.30` for other modes. Focused
-review categories are recorded in the responses. The yes/no probability
-determines whether a lead qualifies. Requests are saved before execution,
-and failures get an error receipt.
+`adversarial-review`, and `verify`, and `0.30` for other modes. The default
+request deadline is 120 seconds with up to two concurrent requests.
+`--max-requests` caps provider calls across an invocation, including token
+retries. A token-rejected request is split when all child calls can fit
+within the remaining allowance.
 
-The default request deadline is `120000 ms` with up to two concurrent requests.
 `--max-context-bytes` caps serialized request bytes at 256 KiB by default.
-`--max-input-tokens` defaults to 28,000 and uses serialized UTF-8 bytes as a
-conservative estimate with reserved space for server overhead. Large reviews
-are split by file or issue group. A review request rejected for its token
-count is split and retried when the evidence can be divided further.
+`--max-input-tokens` defaults to 28,000. Planning uses serialized UTF-8
+bytes as a conservative token estimate with framing headroom.
+
+Contracts are included in full when they fit. Otherwise the planner ranks
+Markdown excerpts against the focus and each evidence slice, using up to a
+third of the effective request budget. The report records selected and
+omitted sections by path and line range. Use repeatable
+`--contract-section 'Exact heading'` to choose sections explicitly:
+
+```sh
+jev-review code . --base origin/main --head HEAD --contract docs/operations.md \
+  --contract-section 'Startup recovery' --estimate
+```
 
 `--max-file-bytes`, `--max-diff-bytes`, and `--max-file-chunks` control
-retention. The CLI and report identify each truncated source, diff, or contract.
-Split reviews by behavior, with relevant tests and contracts in each slice.
-When a single candidate or shared contract exceeds the budget, provide a
-focused excerpt. After reviewing the slices, reconcile coverage and examine
-behavior that crosses their boundaries.
+retention. Split large reviews by behavior, including relevant tests and
+contracts in each slice, then reconcile coverage and examine behavior that
+crosses their boundaries.
 
 ## Local development
 
