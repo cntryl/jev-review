@@ -16,6 +16,7 @@ import type {
   QuestionObservation,
   ReviewContext,
   ReviewLens,
+  ReviewMode,
   SourceFile,
 } from "./types.js";
 
@@ -23,7 +24,7 @@ export function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function location(value: unknown): Location | undefined {
+export function parseLocation(value: unknown): Location | undefined {
   if (!record(value)) return;
   const { path: rawPath, side, startLine, endLine } = value;
   if (
@@ -46,7 +47,7 @@ function location(value: unknown): Location | undefined {
   return { path: normalized, side, startLine, endLine };
 }
 
-function validEvidence(value: unknown): value is string | object {
+export function validEvidence(value: unknown): value is string | object {
   return typeof value === "string"
     ? Boolean(value.trim())
     : typeof value === "object" && value !== null && Object.keys(value).length > 0;
@@ -61,20 +62,25 @@ function normalize(value: JsonValue): JsonValue {
   return typeof value === "string" ? value.trim() : value;
 }
 
-export function parseCases(value: string): ConcreteCase[] {
+export function patchReview(mode: ReviewMode): mode is "code" | "adversarial-review" {
+  return mode === "code" || mode === "adversarial-review";
+}
+
+export function parseCases(
+  value: string,
+  mode: "code" | "adversarial-review" = "adversarial-review",
+): ConcreteCase[] {
   const document: unknown = JSON.parse(value);
   const rows =
     record(document) && Array.isArray(document.candidates) ? document.candidates : jsonRows(value);
   if (!rows)
-    throw new JevReviewError(
-      "adversarial cases must be an array or an object with a candidates array",
-    );
+    throw new JevReviewError("review cases must be an array or an object with a candidates array");
   const ids = new Set<string>();
   return rows.map((row, index) => {
-    if (!record(row)) throw new JevReviewError(`invalid adversarial case at index ${index}`);
+    if (!record(row)) throw new JevReviewError(`invalid review case at index ${index}`);
     const { id, lens, claim, input, codePath, expected, observed, evidence } = row;
-    const cited = location(row.location);
-    const changeAnchor = location(row.changeAnchor);
+    const cited = parseLocation(row.location);
+    const changeAnchor = parseLocation(row.changeAnchor);
     if (
       !cited ||
       (row.changeAnchor !== undefined && !changeAnchor) ||
@@ -82,7 +88,7 @@ export function parseCases(value: string): ConcreteCase[] {
       typeof id !== "string" ||
       !id.trim() ||
       typeof lens !== "string" ||
-      !defaultLenses["adversarial-review"].includes(lens as ReviewLens) ||
+      !defaultLenses[mode].includes(lens as ReviewLens) ||
       typeof claim !== "string" ||
       !claim.trim() ||
       !validValue(input) ||
@@ -92,10 +98,10 @@ export function parseCases(value: string): ConcreteCase[] {
       !validValue(observed)
     ) {
       throw new JevReviewError(
-        `invalid adversarial case at index ${index}: supply id, lens, claim, input, codePath, expected, observed, evidence and a valid location`,
+        `invalid review case at index ${index}: supply id, lens, claim, input, codePath, expected, observed, evidence and a valid location`,
       );
     }
-    if (ids.has(id)) throw new JevReviewError(`duplicate adversarial case id '${id}'`);
+    if (ids.has(id)) throw new JevReviewError(`duplicate review case id '${id}'`);
     ids.add(id);
     return {
       id,
@@ -198,6 +204,7 @@ export function bundleRequests(
 }
 
 export function caseRequest(
+  mode: "code" | "adversarial-review",
   candidate: ConcreteCase,
   scope: ReviewContext,
   model: string,
@@ -206,9 +213,9 @@ export function caseRequest(
   return {
     model,
     state: {
-      review_mode: "adversarial-review",
+      review_mode: mode,
       review_lens: candidate.lens,
-      review_intent: lensDefinitions["adversarial-review"][candidate.lens]?.instructions,
+      review_intent: lensDefinitions[mode][candidate.lens]?.instructions,
       focus: scope.focus,
       candidate,
       comparison_case: falseCase,

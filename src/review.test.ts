@@ -864,9 +864,28 @@ test("replay validates all payloads and resends only failures with their origina
   assert.ok(replayed.results.some(({ responseFile }) => responseFile === successful.responseFile));
   assert.equal(replayed.coverage.complete, true);
   assert.equal(replayed.threshold, settings.threshold);
-  assert.ok(replayed.findings.length > 0);
+  assert.deepEqual(replayed.findings, []);
+  assert.ok(replayed.observations.some(({ lens }) => lens === "semantics"));
 
-  const legacy = { ...initial, coverage: undefined } as unknown as typeof initial;
+  const legacyFinding = {
+    lens: "tests" as const,
+    question: "Can the tests miss the defect?",
+    type: "noul" as const,
+    probability: 0.9,
+    answer: "yes",
+    responseFile: successful.responseFile!,
+    questionId: "legacy-question",
+    files: successful.files,
+  };
+  const legacy = {
+    ...initial,
+    coverage: undefined,
+    results: initial.results.map((result) =>
+      result === successful
+        ? { ...result, findings: [legacyFinding], observations: undefined }
+        : result,
+    ),
+  } as unknown as typeof initial;
   const restored = await retryReview(
     initial.reportFile!,
     legacy,
@@ -878,6 +897,10 @@ test("replay validates all payloads and resends only failures with their origina
   assert.equal(restored.requestSummary.skipped, 1);
   assert.equal(restored.coverage.hunks, null);
   assert.equal(restored.coverage.complete, false);
+  assert.deepEqual(restored.findings, []);
+  assert.ok(
+    restored.observations.some(({ questionId }) => questionId === legacyFinding.questionId),
+  );
   const final = await retryReview(
     restored.reportFile!,
     restored,
@@ -977,5 +1000,87 @@ test("token-rejected replay saves the parent until both child dispatches fit", a
   assert.deepEqual(
     complete.results.filter(({ status }) => status === "succeeded").map(({ files }) => files),
     [["a.ts"], ["b.ts"]],
+  );
+});
+
+test("code review clusters strong generic answers as observations with unchanged coverage", async () => {
+  const patch = (file: string, line: number) =>
+    source(file, `@@ -${line} +${line} @@\n-${"a".repeat(1200)}\n+${"b".repeat(1200)}\n`);
+  const scope = { ...context, diff: [patch("a.ts", 2), patch("b.ts", 8)] };
+  const run = (probability: number) =>
+    review("code", scope, ["resources"], { ...settings, maxContextBytes: 5500 }, undefined, {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => ({
+        ...answer(request),
+        answers: Object.fromEntries(
+          Object.keys(request.questions).map((id) => [id, { type: "noul", noul: probability }]),
+        ),
+      }),
+    });
+  const high = await run(0.95);
+  const low = await run(0.1);
+  assert.deepEqual(high.findings, []);
+  assert.ok(high.results.every(({ findings }) => findings.length === 0));
+  assert.deepEqual(high.coverage, low.coverage);
+  assert.deepEqual(high.coverage.files, ["a.ts", "b.ts"]);
+  assert.equal(high.coverage.hunks?.length, 2);
+  assert.ok(high.results.length > 1);
+  const grouped = high.observations.find(
+    ({ lens, probability }) => lens === "resources" && probability === 0.95,
+  );
+  assert.ok(grouped);
+  assert.deepEqual(
+    grouped.locations.filter(({ side }) => side === "new"),
+    [
+      { path: "a.ts", side: "new", startLine: 2, endLine: 2 },
+      { path: "b.ts", side: "new", startLine: 8, endLine: 8 },
+    ],
+  );
+  assert.equal(
+    high.observations.filter(({ questionId }) => questionId === grouped.questionId).length,
+    1,
+  );
+});
+
+test("code review only scores checkable cases with changed-line anchors", async () => {
+  const report = await review(
+    "code",
+    {
+      ...context,
+      diff: [source("sort.ts", "@@ -2 +2 @@\n-sortAscending(items)\n+sortDescending(items)\n")],
+    },
+    ["semantics"],
+    {
+      ...settings,
+      cases: [
+        concreteCase(),
+        concreteCase({ id: "unanchored", location: { ...testLocation, startLine: 1, endLine: 1 } }),
+        concreteCase({ id: "matching", observed: [1, 2, 3] }),
+      ],
+    },
+    undefined,
+    {
+      resolveApiKey: async () => "test-key",
+      askJev: async (request) => {
+        const response = answer(request);
+        if (request.questions.support) {
+          assert.equal(request.state.review_mode, "code");
+          assert.equal((request.state.candidate as ConcreteCase).id, "direct");
+          response.answers.support = { type: "noul", noul: 0.9 };
+        }
+        return response;
+      },
+    },
+  );
+  assert.equal(report.requestSummary.sent, 2);
+  assert.equal(report.coverage.complete, true);
+  assert.equal(report.coverage.hunks?.length, 1);
+  assert.deepEqual(
+    report.findings.map(({ case: candidate, locations }) => [candidate?.id, locations]),
+    [["direct", [testLocation]]],
+  );
+  assert.deepEqual(
+    report.contextObservations.map(({ id }) => id),
+    ["unanchored", "matching"],
   );
 });

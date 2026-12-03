@@ -66,6 +66,13 @@ jev-review code /path/to/repo \
   --contract docs/product-contract.md
 ```
 
+`code` groups lens answers as exploratory questions with their scores and
+the changed locations examined. Pass `--candidates cases.json` in the same
+format as [adversarial review](#challenge-a-frozen-implementation) to score
+checkable behaviors anchored to the patch. Findings require different
+expected and observed results and a passing evidence score. Coverage
+continues to track reviewed files and hunks when there are zero findings.
+
 Run a focused deep bug hunt:
 
 ```sh
@@ -125,6 +132,41 @@ with executable probes before fixing them. For compatibility reviews, run the
 same probe against the pinned reference version and the implementation build.
 Use a trace from the actual driver when a claim depends on driver behavior.
 
+`verify` also accepts the candidate files used by `code` and
+`adversarial-review`. It retains `input`, `codePath`, `expected`, `observed`,
+`location`, and `changeAnchor`. The CLI names unsupported fields on stderr
+and records them in the receipt.
+
+For a before-and-after check, add `probePair` to the candidate:
+
+```json
+{
+  "id": "missing-key-fixed",
+  "claim": "The patched lookup returns a missing result for an absent key.",
+  "evidence": "The probe opens an empty store and queries xyz.",
+  "probePair": {
+    "probe": "node probes/missing-key.mjs",
+    "assertion": "The lookup returns a missing result.",
+    "baseline": {
+      "commit": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "outcome": "fail",
+      "output": "got stale record"
+    },
+    "patched": {
+      "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "outcome": "pass",
+      "output": "got missing result"
+    }
+  }
+}
+```
+
+Wrap this candidate in the same JSON array as the single-run example. Use
+distinct full Git commit hashes and record a `pass` or `fail` against the same
+assertion for each revision. Both results stay together in the request and
+receipt. The CLI prints the comparison, including pairs with the same outcome.
+Existing `probeOutputs` can accompany a pair or describe a single run.
+
 Find measurable optimizations without dropping correctness:
 
 ```sh
@@ -141,7 +183,9 @@ jev-review optimize /path/to/repo \
 an exact cost or retained resource, a bounded workload, a source-preserving
 improvement, and a deterministic benchmark or probe.
 
-Challenge a frozen implementation with a contract and concrete cases:
+### Challenge a frozen implementation
+
+Supply a contract and concrete cases:
 
 ```sh
 jev-review adversarial-review /path/to/repo \
