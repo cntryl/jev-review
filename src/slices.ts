@@ -58,6 +58,7 @@ export function sliceReviewContext(
           source: {
             ...original,
             path: `${original.path}#items=${range}`,
+            originalPath: original.originalPath ?? original.path,
             content: JSON.stringify(items),
             part: 1,
             parts: 1,
@@ -102,6 +103,7 @@ export function sliceReviewContext(
         for (const half of halves) fragment(half);
       };
       fragment(part.source.content);
+      let offset = part.source.patchOffset ?? 0;
       for (const [index, content] of fragments.entries()) {
         groups.push([
           {
@@ -111,10 +113,12 @@ export function sliceReviewContext(
               content,
               fragment: index + 1,
               fragments: fragments.length,
+              ...(part.source.hunkId ? { patchOffset: offset } : {}),
               truncated: part.source.truncated && index === fragments.length - 1,
             },
           },
         ]);
+        offset += content.length;
       }
     }
   }

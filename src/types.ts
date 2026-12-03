@@ -92,6 +92,88 @@ export interface SourceFile {
   parts: number;
   fragment?: number;
   fragments?: number;
+  hunkId?: number;
+  patchOffset?: number;
+  originalPath?: string;
+  section?: SectionRange;
+}
+
+export interface Location {
+  path: string;
+  side: "old" | "new";
+  startLine: number;
+  endLine: number;
+}
+
+export interface DiffHunk {
+  id: number;
+  path: string;
+  header: string;
+  changed: Location[];
+  oldPath: string;
+  newPath: string;
+  // Side, line number, start and end offsets within the original hunk slice.
+  lines: [Location["side"], number, number, number][];
+}
+
+export interface Exclusion {
+  path: string;
+  kind: "diff" | "source";
+  reason: "glob" | "linguist-generated";
+  pattern?: string;
+}
+
+export interface SectionRange {
+  path: string;
+  heading: string;
+  startLine: number;
+  endLine: number;
+  fragment?: number;
+}
+
+export interface ContractSelection {
+  selected: SectionRange[];
+  omitted: SectionRange[];
+}
+
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+export interface ConcreteCase {
+  id: string;
+  lens: ReviewLens;
+  claim: string;
+  input: JsonValue;
+  codePath: string;
+  expected: JsonValue;
+  observed: JsonValue;
+  evidence: string | object;
+  location: Location;
+  changeAnchor?: Location;
+}
+
+export interface ContextObservation {
+  id: string;
+  lens: ReviewLens;
+  claim: string;
+  reason: string;
+  locations: Location[];
+}
+
+export interface QuestionObservation {
+  lens: ReviewLens;
+  questionId: string;
+  question: string;
+  probability: number;
+  locations: Location[];
+  files: string[];
+  contextFiles?: string[];
+  answer?: string;
 }
 
 export interface Truncation {
@@ -110,12 +192,19 @@ export interface ReviewContext {
   contracts: SourceFile[];
   focus?: string;
   truncations?: Truncation[];
+  exclusions?: Exclusion[];
 }
 
 export interface ReviewOptions {
   model: string;
   threshold: number;
-  outputDir: string;
+  outputDir?: string;
+  worktree?: string;
+  estimate?: boolean;
+  maxRequests?: number;
+  maxLeadsPerLens?: number;
+  contractSections?: string[];
+  cases?: ConcreteCase[];
   dryRun: boolean;
   maxFileBytes: number;
   maxDiffBytes: number;
@@ -137,6 +226,10 @@ export interface Finding {
   files: string[];
   control?: number;
   delta?: number;
+  case?: ConcreteCase;
+  caseIds?: string[];
+  locations?: Location[];
+  causalProbability?: number;
 }
 
 export interface RequestReceipt {
@@ -145,6 +238,10 @@ export interface RequestReceipt {
   response: JevResponse | null;
   error: string | null;
   errorFile?: string;
+  status?: RequestStatus;
+  failureCause?: string;
+  sent?: boolean;
+  estimatedInputTokens?: number;
 }
 
 export interface QuestionScore {
@@ -154,6 +251,8 @@ export interface QuestionScore {
   delta: number | null;
 }
 
+export type RequestStatus = "planned" | "skipped" | "succeeded" | "failed";
+
 export interface LensResult extends RequestReceipt {
   lens: ReviewLens;
   slice: number;
@@ -162,6 +261,48 @@ export interface LensResult extends RequestReceipt {
   control: number | null;
   scores: QuestionScore[];
   retried?: boolean;
+  lenses?: ReviewLens[];
+  hunkIds?: number[];
+  diffFiles?: string[];
+  selection?: ContractSelection;
+  observations?: QuestionObservation[];
+  priority?: number;
+}
+
+export interface UsageTotals {
+  calls: number;
+  sharedCalls: number;
+  estimatedInputTokens: number;
+  reportedInputTokens: number;
+  reportedOutputTokens: number;
+  reportedCalls: number;
+}
+
+export interface RequestSummary {
+  version: 1;
+  maxRequests: number | null;
+  planned: number;
+  scheduled: number;
+  sent: number;
+  succeeded: number;
+  skipped: number;
+  failures: Record<string, number>;
+  usage: UsageTotals;
+  byLens: Record<string, UsageTotals>;
+  byFile: Record<string, UsageTotals>;
+  estimatedPlannedInputTokens: number;
+  largest: { files: string[]; lenses: ReviewLens[]; estimatedInputTokens: number }[];
+}
+
+export interface Coverage {
+  version: 1;
+  complete: boolean;
+  files: string[];
+  uncoveredFiles: string[];
+  contextFiles: string[];
+  hunks: DiffHunk[] | null;
+  uncoveredHunks: DiffHunk[] | null;
+  unknownDiffFiles: string[];
 }
 
 export interface ReviewReport {
@@ -175,4 +316,16 @@ export interface ReviewReport {
   results: LensResult[];
   findings: Finding[];
   dryRun: boolean;
+  estimate?: boolean;
+  reportFile?: string;
+  priorReceipt?: string;
+  requestSummary: RequestSummary;
+  coverage: Coverage;
+  exclusions: Exclusion[];
+  observations: QuestionObservation[];
+  contextObservations: ContextObservation[];
+  caseCount: number;
+  scorableCases: number;
+  maxLeadsPerLens: number;
+  leadCounts: Partial<Record<ReviewLens, { promoted: number; capped: number }>>;
 }

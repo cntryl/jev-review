@@ -1,12 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
-import { open } from "node:fs/promises";
+import { open, realpath } from "node:fs/promises";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { hunkHeader, patchPaths } from "./diff.js";
 import { JevReviewError } from "./error.js";
 import { splitUtf8 } from "./text.js";
-import type { ReviewContext, SourceFile, Truncation } from "./types.js";
+import type { Exclusion, ReviewContext, SourceFile, Truncation } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -21,15 +22,22 @@ interface GitContextOptions {
   maxFileBytes: number;
   maxDiffBytes: number;
   maxFileChunks: number;
+  exclude?: string[];
+  includeGenerated?: boolean;
 }
 
-async function git(repository: string, args: string[]): Promise<string> {
+async function git(repository: string, args: string[], input?: string): Promise<string> {
   try {
-    const result = await execFileAsync("git", ["-C", repository, ...args], {
+    const command = execFileAsync("git", ["-C", repository, ...args], {
       maxBuffer: 64 * 1024 * 1024,
       timeout: 30_000,
     });
-    return result.stdout;
+    if (input !== undefined && command.child.stdin) {
+      // Git's exit status is authoritative if it closes stdin while returning an error.
+      command.child.stdin.on("error", () => {});
+      command.child.stdin.end(input);
+    }
+    return (await command).stdout;
   } catch (error) {
     throw new JevReviewError(`git ${args.join(" ")} failed`, { cause: error });
   }
@@ -68,38 +76,148 @@ async function collectFile(
   }
 }
 
+export async function gitWorktree(repository: string): Promise<string | undefined> {
+  return (await gitOptional(repository, ["rev-parse", "--show-toplevel"]))?.replace(/\r?\n$/, "");
+}
+
 export async function createReviewContext(options: GitContextOptions): Promise<ReviewContext> {
-  let diff: SourceFile[] = [];
-  let changed: string[] = [];
+  const diff: SourceFile[] = [];
+  const changed: string[] = [];
+  const exclusions: Exclusion[] = [];
   const diffLimit = options.maxDiffBytes * options.maxFileChunks;
+  const cwd = await realpath(options.repository);
+  const gitRoot = await gitWorktree(cwd);
+  const root = gitRoot ?? cwd;
+  const worktree = options.head === "WORKTREE";
+  const head = worktree ? undefined : await pinRevision(options.repository, options.head);
+  const base =
+    options.includeDiff && gitRoot && (!worktree || !options.diffFile)
+      ? await gitOptional(root, [
+          "rev-parse",
+          "--verify",
+          "--end-of-options",
+          `${options.base}^{commit}`,
+        ]).then((ref) => ref?.trim())
+      : undefined;
+  const oldTree = head && base ? (await git(root, ["merge-base", base, head])).trim() : undefined;
+  const glob = (file: string) =>
+    options.exclude?.find((pattern) =>
+      path.posix.matchesGlob(file, pattern.replace(/^(?:\.\/)+/, "")),
+    );
+  const attr = async (files: string[], tree?: string) => {
+    if (!gitRoot || options.includeGenerated) return new Set<string>();
+    const paths = [...new Set(files)].filter(
+      (file) => file && file !== ".." && !file.startsWith("../") && !path.isAbsolute(file),
+    );
+    const found = new Set<string>();
+    if (!paths.length) return found;
+    const values = (
+      await git(
+        gitRoot,
+        [
+          "check-attr",
+          ...(tree ? [`--source=${tree}`] : []),
+          "--stdin",
+          "-z",
+          "linguist-generated",
+        ],
+        paths.join("\0") + "\0",
+      )
+    ).split("\0");
+    for (let offset = 0; offset + 2 < values.length; offset += 3) {
+      if (values[offset + 2] === "set" || values[offset + 2] === "true") found.add(values[offset]!);
+    }
+    return found;
+  };
+  const excluded = (
+    file: string,
+    kind: Exclusion["kind"],
+    generated: Set<string>,
+    previous?: string,
+  ) => {
+    const pattern = glob(file) ?? (previous ? glob(previous) : undefined);
+    if (!pattern && !generated.has(file)) return false;
+    exclusions.push({
+      path: file,
+      kind,
+      reason: pattern ? "glob" : "linguist-generated",
+      ...(pattern ? { pattern } : {}),
+    });
+    return true;
+  };
   if (options.diffFile) {
+    const sections = [];
     for await (const [section, truncated] of readPatchSections(options.diffFile, diffLimit)) {
+      if (!section.trim()) continue;
       const { file, previous } = patchPaths(section);
-      diff.push(...diffParts(section, file ?? previous ?? options.diffFile, options, truncated));
+      sections.push({
+        section,
+        truncated,
+        file,
+        previous,
+        label: file ?? previous ?? options.diffFile,
+      });
+    }
+    const [after, before] = await Promise.all([
+      attr(
+        sections.flatMap(({ file }) => (file ? [file] : [])),
+        head,
+      ),
+      attr(
+        sections.flatMap(({ file, previous }) => (!file && previous ? [previous] : [])),
+        oldTree,
+      ),
+    ]);
+    for (const { section, truncated, file, previous, label } of sections) {
+      if (!excluded(label, "diff", file ? after : before, previous))
+        diff.push(...diffParts(section, label, options, truncated));
       if (file) changed.push(file);
     }
   } else if (options.includeDiff) {
-    const worktree = options.head === "WORKTREE";
-    const revision = worktree ? options.base : `${options.base}...${options.head}`;
+    const revision = worktree ? (base ?? options.base) : `${base ?? options.base}...${head}`;
     const hasHead =
       !worktree ||
+      base ||
       (await gitOptional(options.repository, ["rev-parse", "--verify", "HEAD"])) !== null;
     if (hasHead) {
       const entries = (
-        await git(options.repository, ["diff", "--name-status", "--no-renames", "-z", revision])
+        await git(root, ["diff", "--name-status", "--no-renames", "-z", revision, "--"])
       ).split("\0");
       const changes: { file: string; deleted: boolean }[] = [];
       for (let index = 0; index + 1 < entries.length; index += 2) {
         const file = entries[index + 1];
         if (file) changes.push({ file, deleted: entries[index] === "D" });
       }
-      for (let index = 0; index < changes.length; index += 8) {
-        const batch = changes.slice(index, index + 8);
+      const [after, before] = await Promise.all([
+        attr(
+          changes.filter(({ deleted }) => !deleted).map(({ file }) => file),
+          head,
+        ),
+        attr(
+          changes.filter(({ deleted }) => deleted).map(({ file }) => file),
+          oldTree,
+        ),
+      ]);
+      const retained = changes.filter(
+        ({ file, deleted }) => !excluded(file, "diff", deleted ? before : after),
+      );
+      for (let index = 0; index < retained.length; index += 8) {
+        const batch = retained.slice(index, index + 8);
         const parts = await Promise.all(
           batch.map(async ({ file }) => {
             const [contents, truncated] = await readBoundedGit(
-              options.repository,
-              ["--literal-pathspecs", "diff", "--binary", "--no-renames", revision, "--", file],
+              root,
+              [
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                "--no-renames",
+                revision,
+                "--",
+                file,
+              ],
               diffLimit,
             );
             return diffParts(contents, file, options, truncated);
@@ -107,17 +225,46 @@ export async function createReviewContext(options: GitContextOptions): Promise<R
         );
         diff.push(...parts.flat());
       }
-      changed = changes.filter(({ deleted }) => !deleted).map(({ file }) => file);
+      changed.push(...changes.filter(({ deleted }) => !deleted).map(({ file }) => file));
     }
-    if (worktree) changed.push(...(await untrackedPaths(options.repository)));
+    if (worktree) changed.push(...(await untrackedPaths(root)));
   }
   const inferredPaths = new Set(changed);
-  const sourcePaths = [...new Set([...inferredPaths, ...options.files])];
-  const sourceHead = options.head === "WORKTREE" ? undefined : options.head;
+  const sourcePaths = [
+    ...new Set([
+      ...inferredPaths,
+      ...options.files.map((file) =>
+        path.relative(root, path.resolve(cwd, file)).split(path.sep).join("/"),
+      ),
+    ]),
+  ];
+  const sourceTree = (file: string) =>
+    (options.diffFile && !inferredPaths.has(file)) || file === ".." || file.startsWith("../")
+      ? undefined
+      : head;
+  const [historical, current] = await Promise.all([
+    attr(
+      sourcePaths.filter((file) => sourceTree(file)),
+      head,
+    ),
+    attr(sourcePaths.filter((file) => !sourceTree(file))),
+  ]);
+  // A glob on either side of a rename also excludes the inferred destination source.
+  const removedDiff = new Map(
+    exclusions.filter(({ kind }) => kind === "diff").map((item) => [item.path, item]),
+  );
+  const retainedSources = sourcePaths.filter((file) => {
+    const removed = removedDiff.get(file);
+    if (removed) {
+      exclusions.push({ ...removed, kind: "source" });
+      return false;
+    }
+    return !excluded(file, "source", sourceTree(file) ? historical : current);
+  });
   const files: SourceFile[] = [];
-  for (let index = 0; index < sourcePaths.length; index += 8) {
+  for (let index = 0; index < retainedSources.length; index += 8) {
     const batch = await Promise.all(
-      sourcePaths
+      retainedSources
         .slice(index, index + 8)
         .map((file) =>
           collectFile(
@@ -125,7 +272,7 @@ export async function createReviewContext(options: GitContextOptions): Promise<R
             file,
             options.maxFileBytes,
             options.maxFileChunks,
-            options.diffFile && !inferredPaths.has(file) ? undefined : sourceHead,
+            sourceTree(file),
           ),
         ),
     );
@@ -151,13 +298,20 @@ export async function createReviewContext(options: GitContextOptions): Promise<R
     repository:
       (await gitOptional(options.repository, ["config", "--get", "remote.origin.url"]))?.trim() ??
       path.resolve(options.repository),
-    base: options.base,
-    head: options.head,
+    base: oldTree ?? base ?? options.base,
+    head: head ?? options.head,
+    exclusions,
     diff,
     files,
     contracts,
     truncations,
   };
+}
+
+async function pinRevision(repository: string, ref: string): Promise<string> {
+  return (
+    await git(repository, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`])
+  ).trim();
 }
 
 function diffParts(
@@ -178,7 +332,12 @@ function diffParts(
 }
 
 async function* readPatchSections(file: string, limit: number): AsyncGenerator<[string, boolean]> {
-  const prefix = "diff --git ";
+  const gitPrefix = "diff --git ";
+  const plainPrefix = "--- ";
+  let gitSection = false;
+  let plainSection = false;
+  let oldLines = 0;
+  let newLines = 0;
   let bytes = 0;
   let segments: string[] = [];
   let pending = "";
@@ -189,15 +348,36 @@ async function* readPatchSections(file: string, limit: number): AsyncGenerator<[
     pending = "";
     for (const segment of text.split(/(?<=\n)/)) {
       if (!segment) continue;
-      if (startOfLine && segment.length < prefix.length && prefix.startsWith(segment)) {
-        pending = segment;
-        break;
-      }
-      if (startOfLine && segment.startsWith(prefix) && bytes) {
-        yield [segments.join(""), truncated];
-        segments = [];
-        bytes = 0;
-        truncated = false;
+      if (startOfLine) {
+        const hunk = hunkHeader.exec(segment);
+        if (
+          !segment.endsWith("\n") &&
+          ([gitPrefix, plainPrefix, "@@ -"].some((prefix) => prefix.startsWith(segment)) ||
+            (!hunk && segment.startsWith("@@ -") && segment.length < 128))
+        ) {
+          pending = segment;
+          break;
+        }
+        const gitHeader = segment.startsWith(gitPrefix);
+        const plainHeader =
+          !gitSection && oldLines === 0 && newLines === 0 && segment.startsWith(plainPrefix);
+        if (gitHeader || (plainHeader && plainSection)) {
+          if (bytes) yield [segments.join(""), truncated];
+          segments = [];
+          bytes = 0;
+          truncated = false;
+          oldLines = 0;
+          newLines = 0;
+        }
+        gitSection ||= gitHeader;
+        plainSection ||= plainHeader;
+        if (hunk) {
+          oldLines = Number(hunk[2] ?? 1);
+          newLines = Number(hunk[4] ?? 1);
+        } else {
+          if (oldLines > 0 && (segment.startsWith("-") || segment.startsWith(" "))) oldLines -= 1;
+          if (newLines > 0 && (segment.startsWith("+") || segment.startsWith(" "))) newLines -= 1;
+        }
       }
       const segmentBytes = Buffer.byteLength(segment);
       const room = limit - bytes;
@@ -218,62 +398,6 @@ async function* readPatchSections(file: string, limit: number): AsyncGenerator<[
     truncated ||= pending.length > limit - bytes;
   }
   if (segments.length) yield [segments.join(""), truncated];
-}
-
-const gitPathEscapes: Record<string, string> = {
-  a: "\u0007",
-  b: "\b",
-  f: "\f",
-  n: "\n",
-  r: "\r",
-  t: "\t",
-  v: "\v",
-  '"': '"',
-  "\\": "\\",
-};
-
-function decodeGitPath(value: string): string | undefined {
-  if (!value.startsWith('"')) return value;
-  if (!value.endsWith('"') || value.length < 2) return undefined;
-  const chunks = value.slice(1, -1).split(/\\([0-3][0-7]{2}|[abfnrtv"\\])/g);
-  const bytes: Buffer[] = [];
-  for (const [index, chunk] of chunks.entries()) {
-    if (index % 2 === 0) {
-      if (/["\\]/.test(chunk)) return undefined;
-      bytes.push(Buffer.from(chunk));
-    } else if (chunk.length === 3) {
-      bytes.push(Buffer.from([Number.parseInt(chunk, 8)]));
-    } else {
-      bytes.push(Buffer.from(gitPathEscapes[chunk]!));
-    }
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(bytes));
-  } catch {
-    return undefined;
-  }
-}
-
-function patchPaths(section: string): { file?: string; previous?: string } {
-  const endOfHeader = section.search(/^(?:@@|GIT binary patch)/m);
-  const headers = endOfHeader < 0 ? section : section.slice(0, endOfHeader);
-  const decode = (raw: string | undefined, prefix: string): string | undefined => {
-    if (!raw) return undefined;
-    const value = decodeGitPath(raw.replace(/\t$/, ""));
-    if (!value?.startsWith(prefix) || value === "/dev/null") return undefined;
-    const file = value.slice(prefix.length);
-    return file && !file.includes("\0") && !path.isAbsolute(file) && !file.split("/").includes("..")
-      ? file
-      : undefined;
-  };
-  return {
-    file:
-      decode(/^\+\+\+ (.+)$/m.exec(headers)?.[1], "b/") ??
-      decode(/^rename to (.+)$/m.exec(headers)?.[1], ""),
-    previous:
-      decode(/^--- (.+)$/m.exec(headers)?.[1], "a/") ??
-      decode(/^rename from (.+)$/m.exec(headers)?.[1], ""),
-  };
 }
 
 export function changedPathsFromDiff(diff: string): string[] {
