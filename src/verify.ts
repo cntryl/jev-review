@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { parseLocation, record, validEvidence } from "./adversarial.js";
 import {
   falseCase,
   readNoul,
@@ -15,13 +16,45 @@ import {
   requestBudget,
   requestDependencies,
 } from "./requests.js";
-import type { JevRequest, RequestReceipt, ReviewOptions } from "./types.js";
+import type { JevRequest, JsonValue, Location, RequestReceipt, ReviewOptions } from "./types.js";
+
+interface ProbeResult {
+  commit: string;
+  outcome: "pass" | "fail";
+  output: string;
+}
+
+interface ProbePair {
+  probe: string;
+  assertion: string;
+  baseline: ProbeResult;
+  patched: ProbeResult;
+}
 
 interface Candidate {
   id: string;
   claim: string;
   evidence: string | object;
   probeOutputs?: unknown;
+  probePair?: ProbePair;
+  lens?: string;
+  input?: JsonValue;
+  codePath?: string;
+  expected?: JsonValue;
+  observed?: JsonValue;
+  location?: Location;
+  changeAnchor?: Location;
+}
+
+interface IgnoredFields {
+  id: string;
+  fields: string[];
+}
+
+function discardedKeys(supplied: object, retained: object, prefix = ""): string[] {
+  return Object.keys(supplied)
+    .filter((key) => !Object.hasOwn(retained, key))
+    .map((key) => prefix + key);
 }
 
 interface CandidateResult extends Candidate {
@@ -39,46 +72,120 @@ interface VerificationRequest extends RequestReceipt {
   control: number | null;
   controlSeverity: number | null;
   retried?: boolean;
+  probePairs?: { id: string; comparison: string; probePair: ProbePair }[];
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+function probePairFor(value: unknown, id: string): ProbePair {
+  const invalid = (field: string, requirement: string): never => {
+    throw new JevReviewError(`candidate '${id}' ${field} ${requirement}`);
+  };
+  if (!record(value))
+    return invalid("probePair", "must contain one probe, one assertion, and both revision results");
+  const { probe, assertion } = value;
+  if (typeof probe !== "string" || !probe.trim())
+    return invalid("probePair.probe", "requires a shared probe command or description");
+  if (typeof assertion !== "string" || !assertion.trim())
+    return invalid("probePair.assertion", "requires a shared assertion");
+  const parseResult = (side: "baseline" | "patched"): ProbeResult => {
+    const result = value[side];
+    const field = `probePair.${side}`;
+    if (!record(result)) return invalid(field, "result is required");
+    const { commit, outcome, output } = result;
+    if (typeof commit !== "string" || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(commit))
+      return invalid(
+        `${field}.commit`,
+        "must be a full Git commit hash (40 or 64 hexadecimal characters)",
+      );
+    if (outcome !== "pass" && outcome !== "fail")
+      return invalid(`${field}.outcome`, 'must be "pass" or "fail"');
+    if (typeof output !== "string")
+      return invalid(
+        `${field}.output`,
+        "requires an output excerpt (an empty string is valid for silent probes)",
+      );
+    for (const key of ["probe", "assertion"] as const) {
+      if (Object.hasOwn(result, key) && result[key] !== value[key])
+        return invalid(`${field}.${key}`, `does not match the shared ${key}`);
+    }
+    return { commit, outcome, output };
+  };
+  const baseline = parseResult("baseline");
+  const patched = parseResult("patched");
+  if (baseline.commit.toLowerCase() === patched.commit.toLowerCase())
+    return invalid("probePair", "requires baseline and patched results from distinct commits");
+  return { probe, assertion, baseline, patched };
 }
 
-export function parseCandidates(text: string): Candidate[] {
+export function parseCandidates(
+  text: string,
+  onIgnored?: (item: IgnoredFields) => void,
+): Candidate[] {
   let value: unknown;
   try {
     value = JSON.parse(text);
   } catch (error) {
     throw new JevReviewError("candidates must be valid JSON", { cause: error });
   }
-  const rows = isRecord(value) ? value.candidates : value;
+  const rows = record(value) ? value.candidates : value;
   if (!Array.isArray(rows) || rows.length === 0) {
     throw new JevReviewError("supply a non-empty candidates array");
   }
   const ids = new Set<string>();
   return rows.map((row: unknown, index) => {
     if (
-      !isRecord(row) ||
+      !record(row) ||
       typeof row.id !== "string" ||
       !row.id.trim() ||
-      /[\s\p{C}]/u.test(row.id) ||
       typeof row.claim !== "string" ||
       !row.claim.trim() ||
-      !(
-        (typeof row.evidence === "string" && row.evidence.trim()) ||
-        (row.evidence !== null &&
-          typeof row.evidence === "object" &&
-          Object.keys(row.evidence).length)
-      )
+      !validEvidence(row.evidence)
     ) {
       throw new JevReviewError(
-        `candidate ${index + 1} requires an id without whitespace, a claim, and non-empty evidence`,
+        `candidate ${index + 1} requires an id, a claim, and non-empty evidence`,
       );
     }
     if (ids.has(row.id)) throw new JevReviewError(`duplicate candidate id '${row.id}'`);
     ids.add(row.id);
-    return { id: row.id, claim: row.claim, evidence: row.evidence, probeOutputs: row.probeOutputs };
+    const candidate: Candidate = {
+      id: row.id,
+      claim: row.claim,
+      evidence: row.evidence,
+      probeOutputs: row.probeOutputs,
+    };
+    const ignored: string[] = [];
+    for (const field of ["input", "expected", "observed"] as const) {
+      if (Object.hasOwn(row, field)) candidate[field] = row[field] as JsonValue;
+    }
+    for (const field of ["lens", "codePath"] as const) {
+      if (!Object.hasOwn(row, field)) continue;
+      const value = row[field];
+      if (typeof value !== "string" || !value.trim())
+        throw new JevReviewError(`candidate '${row.id}' ${field} must be non-empty text`);
+      candidate[field] = value;
+    }
+    for (const field of ["location", "changeAnchor"] as const) {
+      if (!Object.hasOwn(row, field)) continue;
+      const location = parseLocation(row[field]);
+      if (!location)
+        throw new JevReviewError(
+          `candidate '${row.id}' ${field} requires path, side, startLine and endLine`,
+        );
+      candidate[field] = location;
+      ignored.push(...discardedKeys(row[field] as object, location, `${field}.`));
+    }
+    if (Object.hasOwn(row, "probePair")) {
+      const pair = probePairFor(row.probePair, row.id);
+      candidate.probePair = pair;
+      const supplied = row.probePair as Record<string, object>;
+      ignored.push(
+        ...discardedKeys(supplied, pair, "probePair."),
+        ...discardedKeys(supplied.baseline!, pair.baseline, "probePair.baseline."),
+        ...discardedKeys(supplied.patched!, pair.patched, "probePair.patched."),
+      );
+    }
+    const fields = [...discardedKeys(row, candidate), ...ignored].sort();
+    if (fields.length) onIgnored?.({ id: row.id, fields });
+    return candidate;
   });
 }
 
@@ -93,7 +200,10 @@ function buildVerificationRequest(
   for (const [index, candidate] of candidates.entries()) {
     const key = `candidate_${index + 1}`;
     state[key] = candidate;
-    questions[key] = supportQuestion(`state.${key}`);
+    const question = supportQuestion(`state.${key}`);
+    if (candidate.probePair)
+      question.instructions += ` Compare the baseline and patched results in \`state.${key}.probePair\` under their shared assertion.`;
+    questions[key] = question;
     if (severity) questions[`${key}_severity`] = severityQuestion(`state.${key}`);
   }
   return { model, state, questions };
@@ -149,8 +259,20 @@ async function dispatchVerification(
       const answers = receipt.response?.answers;
       const control = readNoul(answers?.control);
       const controlSeverity = readSeverity(answers?.control_severity);
+      const probePairs = cases.flatMap(([, { id, probePair }]) =>
+        probePair
+          ? [
+              {
+                id,
+                probePair,
+                comparison: `${probePair.baseline.outcome} → ${probePair.patched.outcome}`,
+              },
+            ]
+          : [],
+      );
       const result: VerificationRequest = {
         ...receipt,
+        ...(probePairs.length ? { probePairs } : {}),
         candidates: cases.map(([, { id }]) => id),
         control,
         controlSeverity,
@@ -205,6 +327,7 @@ async function verificationReport(
   planned: number,
   ranked: CandidateResult[],
   priorReceipt?: string,
+  ignoredFields: IgnoredFields[] = [],
 ) {
   ranked.sort(
     (left, right) =>
@@ -228,6 +351,7 @@ async function verificationReport(
     requests,
     ranked,
     priorReceipt,
+    ignoredFields,
     requestSummary: requestSummary(
       attempted.map((result, slice) => ({
         ...result,
@@ -252,7 +376,10 @@ export async function verify(
   apiKeyFile?: string,
   dependencies = requestDependencies,
 ) {
-  const candidates = parseCandidates(await readFile(candidatesFile, "utf8"));
+  const ignoredFields: IgnoredFields[] = [];
+  const candidates = parseCandidates(await readFile(candidatesFile, "utf8"), (item) =>
+    ignoredFields.push(item),
+  );
   const build = (items: Candidate[]) => buildVerificationRequest(items, options.model, severity);
   const batches = packRequests(
     candidates,
@@ -268,7 +395,17 @@ export async function verify(
     options,
   );
   const requests = results.map(({ result }) => result);
-  return verificationReport(run, options, severity, requests, requests, batches.length, ranked);
+  return verificationReport(
+    run,
+    options,
+    severity,
+    requests,
+    requests,
+    batches.length,
+    ranked,
+    undefined,
+    ignoredFields,
+  );
 }
 
 export async function retryVerification(
@@ -287,7 +424,7 @@ export async function retryVerification(
     !Array.isArray(previous.ranked) ||
     !previous.requests.every(
       (row) =>
-        isRecord(row) &&
+        record(row) &&
         typeof row.requestFile === "string" &&
         Array.isArray(row.candidates) &&
         (row.error === null || typeof row.error === "string"),

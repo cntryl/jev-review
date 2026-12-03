@@ -6,7 +6,7 @@ import { defaultLenses } from "./lenses.js";
 import { candidateLabels, focusedReview, plannerEvidence, retryReview, review } from "./review.js";
 import { defaultContextBytes, defaultInputTokens, receiptDirectory } from "./requests.js";
 import { retryVerification, verify } from "./verify.js";
-import { parseCases, record } from "./adversarial.js";
+import { parseCases, patchReview, record } from "./adversarial.js";
 import { reviewExit } from "./report.js";
 import { sourceTexts } from "./text.js";
 import {
@@ -56,7 +56,7 @@ const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example:
   code: {
     summary: "Review planner/runtime parity, semantics, resources, and test strength.",
     evidence:
-      "Provide a base/head diff or an explicit --diff file. Changed source is inferred; add --file for evidence outside the diff.",
+      "Review a Git diff and optional source. Use --candidates to score concrete behaviors anchored to changed lines.",
     example: "jev-review code . --base origin/main --head HEAD --contract docs/product-contract.md",
   },
   bughunt: {
@@ -114,7 +114,7 @@ const modeHelp: Record<ReviewMode, { summary: string; evidence: string; example:
   verify: {
     summary: "Rank concrete claims against their evidence and a known-false control.",
     evidence:
-      "Supply --candidates <JSON file> with id, claim, evidence, and optional probeOutputs. Use --severity for a 0–4 impact score.",
+      "Supply --candidates <JSON file> with id, claim, and evidence. Patch details, probeOutputs, and a pinned baseline/patched probePair are optional.",
     example: "jev-review verify --candidates candidates.json --severity",
   },
 };
@@ -160,7 +160,7 @@ Options:
   --limit <n>             Maximum GitHub issues to fetch (default: 10000)
   --plan <path>           Write the generated backlog plan to a path
   --apply <path>          Apply an approved backlog plan (incompatible with --dry-run)
-  --candidates <path>     Candidate JSON for adversarial-review or verify
+  --candidates <path>     Candidate JSON for code, adversarial-review or verify
   --severity              Add a 0–4 severity estimate in verify mode
   --lens <csv>            Override the mode's default lenses
   --model <name>          TypeSafe model alias (default: jev-latest)
@@ -490,9 +490,9 @@ function parse(args: string[]): { repository: string; options: CliOptions } {
   if (mode === "verify") {
     if (!options.candidatesFile) fail("verify requires --candidates <JSON file>");
     if (options.applyPlanFile) fail("--apply is unavailable in verify mode");
-  } else if (options.severity || (options.candidatesFile && mode !== "adversarial-review")) {
+  } else if (options.severity || (options.candidatesFile && !patchReview(mode))) {
     fail(
-      "--candidates requires verify or adversarial-review mode; --severity requires verify mode",
+      "--candidates requires code, adversarial-review or verify mode; --severity requires verify mode",
     );
   }
   return {
@@ -558,7 +558,9 @@ function agentDescription(): Record<string, unknown> {
       code: {
         lenses: defaultLenses.code,
         required: "Git base/head diff or --diff; changed source is inferred",
-        recommended: ["--contract <contract>"],
+        recommended: ["--contract <contract>", "--candidates <concrete case JSON>"],
+        leads:
+          "Grouped lens answers are exploratory. A finding needs a supplied case with different expected and observed behavior and a valid changed-line anchor.",
         example:
           "jev-review code . --base origin/main --head HEAD --contract docs/product-contract.md",
       },
@@ -628,8 +630,32 @@ function agentDescription(): Record<string, unknown> {
         example: "jev-review backlog . --github-repo owner/repo --limit 10000 --dry-run",
       },
       verify: {
-        required:
-          "--candidates <JSON array or {candidates: []} of id, claim, evidence, optional probeOutputs>",
+        required: "--candidates <JSON array or {candidates: []} of id, claim and evidence>",
+        optionalFields: [
+          "lens",
+          "input",
+          "codePath",
+          "expected",
+          "observed",
+          "location",
+          "changeAnchor",
+          "probeOutputs",
+          "probePair",
+        ],
+        probePair: {
+          probe: "One command or procedure run against both revisions",
+          assertion: "The shared behavior assertion",
+          baseline: {
+            commit: "Full Git commit hash",
+            outcome: "pass|fail",
+            output: "Output excerpt",
+          },
+          patched: {
+            commit: "Distinct full Git commit hash",
+            outcome: "pass|fail",
+            output: "Output excerpt",
+          },
+        },
         recommended: ["--severity", "--dry-run"],
         example: "jev-review verify --candidates candidates.json --severity",
       },
@@ -802,9 +828,10 @@ async function main(): Promise<void> {
       );
     }
   }
-  if (options.mode === "adversarial-review" && options.candidatesFile)
+  if (patchReview(options.mode) && options.candidatesFile)
     options.cases = parseCases(
       await readFile(path.resolve(repository, options.candidatesFile), "utf8"),
+      options.mode,
     );
   if (options.mode === "backlog" && (!options.estimate || options.backlogPlanFile)) {
     if (!options.backlogPlanFile) options.outputDir = await receiptDirectory(options);
@@ -862,7 +889,7 @@ function printReview(report: ReviewReport) {
   }
   for (const item of report.exclusions)
     console.log(`Excluded ${item.kind} ${item.path} (${item.pattern ?? item.reason})`);
-  if (report.mode === "adversarial-review" && report.scorableCases === 0)
+  if (patchReview(report.mode) && report.scorableCases === 0)
     console.log("No concrete cases to score.");
   if (report.dryRun) return;
 
@@ -922,7 +949,9 @@ function printReview(report: ReviewReport) {
         `  Input ${displayValue(finding.case.input)} | Expected ${displayValue(finding.case.expected)} | Observed ${displayValue(finding.case.observed)}`,
       );
   }
-  const changedQuestions = report.observations.filter(({ locations }) => locations.length);
+  const changedQuestions = report.observations.filter(
+    ({ locations, contextFiles }) => locations.length || !contextFiles?.length,
+  );
   const contextQuestions = report.observations.filter(
     ({ locations, contextFiles }) => !locations.length && contextFiles?.length,
   );
@@ -930,7 +959,7 @@ function printReview(report: ReviewReport) {
     console.log("Exploratory questions");
     for (const item of changedQuestions)
       console.log(
-        `- [${item.lens}/${item.questionId}] ${item.probability.toFixed(2)}${item.answer ? ` (${item.answer})` : ""} ${item.question} [${item.locations.map(formatLocation).join(", ")}]`,
+        `- [${item.lens}/${item.questionId}] ${item.probability.toFixed(2)}${item.answer ? ` (${item.answer})` : ""} ${item.question} [${(item.locations.length ? item.locations.map(formatLocation) : item.files).join(", ")}]`,
       );
   }
   if (contextQuestions.length || report.contextObservations.length) {
@@ -947,16 +976,39 @@ function printReview(report: ReviewReport) {
   process.exitCode = reviewExit(report.coverage.complete, report.findings.length > 0);
 }
 
+function singleLine(value: string): string {
+  return value.replace(/[\s\p{C}]+/gu, " ").trim();
+}
+
 function printVerification(report: Awaited<ReturnType<typeof verify>>) {
+  for (const { id, fields } of report.ignoredFields) {
+    process.stderr.write(
+      `verify ${singleLine(id)}: discarded fields ${fields.map(singleLine).join(", ")}\n`,
+    );
+  }
+  const pairs = new Map(
+    report.requests.flatMap(({ probePairs }) =>
+      (probePairs ?? []).map((entry) => [entry.id, entry] as const),
+    ),
+  );
+  const printPairs = () => {
+    for (const { id, comparison, probePair } of pairs.values()) {
+      const unchanged =
+        probePair.baseline.outcome === probePair.patched.outcome ? " (same outcome)" : "";
+      console.log(`Probe pair ${singleLine(id)} — ${comparison}${unchanged}`);
+    }
+  };
   if (report.estimate) {
     printPlan(report.requestSummary);
+    printPairs();
     console.log(`Report: ${report.reportFile}`);
     return;
   }
   if (report.dryRun) {
-    process.stdout.write(
-      `Wrote ${report.requests.length} verification requests. Report: ${report.reportFile}\n`,
-    );
+    const scheduled = report.requestSummary.scheduled;
+    console.log(`Wrote ${scheduled} verification request${scheduled === 1 ? "" : "s"}`);
+    printPairs();
+    console.log(`Report: ${report.reportFile}`);
     return;
   }
   process.stdout.write(
@@ -964,16 +1016,17 @@ function printVerification(report: Awaited<ReturnType<typeof verify>>) {
   );
   for (const candidate of report.ranked) {
     const scores = [
-      candidate.id,
+      singleLine(candidate.id),
       candidate.probability.toFixed(2),
       candidate.control.toFixed(2),
       candidate.delta.toFixed(2),
     ];
     if (report.severity)
       scores.push(candidate.severity!.toFixed(2), candidate.controlSeverity!.toFixed(2));
-    scores.push(candidate.lead ? "yes" : "", candidate.claim.replace(/[\s\p{C}]+/gu, " ").trim());
+    scores.push(candidate.lead ? "yes" : "", singleLine(candidate.claim));
     process.stdout.write(`${scores.join("\t")}\n`);
   }
+  printPairs();
   for (const request of report.requests) {
     if (request.error)
       process.stderr.write(`verify ${request.candidates.join(", ")}: ${request.error}\n`);

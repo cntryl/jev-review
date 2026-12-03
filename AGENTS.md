@@ -35,7 +35,7 @@ Pin the commits and inventory changed paths. Split by behavior, keeping implemen
 
 Define the expected outcome or target score and rubric before changing code. Use `optimize --focus` with a named metric, workload, and behavior contract. Compare revisions on the same probes, rubric, and controls. Confirm improvements with executable evidence and cases held out during tuning.
 
-Read the code and record each candidate's input, source location, and expected and observed behavior. For adversarial review, attach cases via `--candidates` with old or new patch lines. Cite the changed call site and capture the causal path when the effect occurs in unchanged code. Run `jev-review verify --candidates candidates.json`, optionally with `--severity`. Compare scores against the control and confirm leads on the implementation and pinned reference build. Use relevant lenses and supply observed protocol behavior.
+Read the code and record each candidate's input, source location, and expected and observed behavior. For code or adversarial review, attach cases via `--candidates` with old or new patch lines. Use grouped lens answers to guide investigation. Cite the changed call site and capture the causal path when the effect occurs in unchanged code. Run `jev-review verify --candidates candidates.json`, optionally with `--severity`. Use `probePair` to record the same probe and assertion with results from distinct pinned revisions. Compare scores against the control and confirm leads on the implementation and pinned reference build. Use relevant lenses and supply observed protocol behavior.
 
 ## Local Credentials and Evidence
 

@@ -4,6 +4,7 @@ import {
   caseFindings,
   caseRequest,
   clusterQuestions,
+  patchReview,
   qualifyCase,
   record,
 } from "./adversarial.js";
@@ -323,7 +324,7 @@ function assessJob(job: ReviewJob, receipt: RequestReceipt, threshold: number): 
         : [];
     });
   }
-  if (mode !== "adversarial-review") {
+  if (!patchReview(mode)) {
     result.findings = extractFindings(
       lens,
       request,
@@ -463,8 +464,8 @@ async function writeReview(
   const maxLeadsPerLens = options.maxLeadsPerLens ?? defaultMaxLeads;
   const allFindings = results.flatMap((result) => result.findings);
   const { promoted, counts } = capFindings(
-    scope.mode === "adversarial-review" ? allFindings : [],
-    maxLeadsPerLens,
+    patchReview(scope.mode) ? allFindings : [],
+    scope.mode === "adversarial-review" ? maxLeadsPerLens : Infinity,
   );
   if (scope.mode === "adversarial-review") {
     for (const lens of metadata.lenses ?? []) counts[lens] ??= { promoted: 0, capped: 0 };
@@ -478,7 +479,7 @@ async function writeReview(
     truncations,
     exclusions: metadata.exclusions ?? [],
     results,
-    findings: scope.mode === "adversarial-review" ? promoted : allFindings,
+    findings: patchReview(scope.mode) ? promoted : allFindings,
     observations: clusterQuestions(results.flatMap(({ observations }) => observations ?? [])),
     contextObservations: metadata.contextObservations ?? [],
     caseCount: metadata.caseCount ?? 0,
@@ -525,31 +526,32 @@ export async function review(
   const excludedAll =
     !scope.diff.length && !scope.files.length && Boolean(context.exclusions?.length);
   try {
-    for (const candidate of options.cases ?? []) {
-      const qualified = qualifyCase(candidate, indexed.hunks, context, lenses);
-      if ("reason" in qualified) {
-        contextObservations.push(qualified);
-        continue;
+    if (patchReview(mode))
+      for (const candidate of options.cases ?? []) {
+        const qualified = qualifyCase(candidate, indexed.hunks, context, lenses);
+        if ("reason" in qualified) {
+          contextObservations.push(qualified);
+          continue;
+        }
+        const part = { ...scope, diff: [qualified.source], files: [] };
+        const build = (selected: ReviewContext) =>
+          caseRequest(mode, candidate, selected, options.model, qualified.indirect);
+        let request = contracts.prepare(part, build);
+        if (requestBytes(request) > budget) {
+          const excerpt = excerptForLocation(
+            qualified.source,
+            qualified.indirect ? candidate.changeAnchor! : candidate.location,
+          );
+          request = contracts.prepare({ ...part, diff: [excerpt] }, build);
+        }
+        if (requestBytes(request) > budget) {
+          if (context.contracts.length) throw contracts.failure();
+          throw new JevReviewError(
+            `case '${candidate.id}' exceeds the effective ${budget}-byte request budget`,
+          );
+        }
+        jobs.push(make([candidate.lens], request, 0, contracts.selection(request)));
       }
-      const part = { ...scope, diff: [qualified.source], files: [] };
-      const build = (selected: ReviewContext) =>
-        caseRequest(candidate, selected, options.model, qualified.indirect);
-      let request = contracts.prepare(part, build);
-      if (requestBytes(request) > budget) {
-        const excerpt = excerptForLocation(
-          qualified.source,
-          qualified.indirect ? candidate.changeAnchor! : candidate.location,
-        );
-        request = contracts.prepare({ ...part, diff: [excerpt] }, build);
-      }
-      if (requestBytes(request) > budget) {
-        if (context.contracts.length) throw contracts.failure();
-        throw new JevReviewError(
-          `case '${candidate.id}' exceeds the effective ${budget}-byte request budget`,
-        );
-      }
-      jobs.push(make([candidate.lens], request, 0, contracts.selection(request)));
-    }
     if (!excludedAll) {
       for (const group of groups) {
         const build = (part: ReviewContext) =>
@@ -729,7 +731,31 @@ export async function retryReview(
     const kept = replayable.includes(result) ? preserved.get(result) : result;
     return kept ? [kept] : [];
   });
-  const merged = [...carried, ...attempted.filter((result) => result.status !== "skipped")];
+  // Older code receipts recorded generic answers as findings. Carry them as observations.
+  const carriedResults =
+    mode === "code"
+      ? carried.map((result): LensResult => {
+          const generic = result.findings.filter((finding) => !finding.case);
+          if (generic.length === 0) return result;
+          return {
+            ...result,
+            findings: result.findings.filter((finding) => finding.case),
+            observations: [
+              ...(result.observations ?? []),
+              ...generic.map((finding) => ({
+                lens: finding.lens,
+                questionId: finding.questionId,
+                question: finding.question,
+                probability: finding.probability,
+                ...(finding.type === "choice" ? { answer: finding.answer } : {}),
+                locations: finding.locations ?? [],
+                files: finding.files,
+              })),
+            ],
+          };
+        })
+      : carried;
+  const merged = [...carriedResults, ...attempted.filter((result) => result.status !== "skipped")];
   return writeReview(
     run,
     identity,
